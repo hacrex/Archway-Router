@@ -1,0 +1,119 @@
+{
+  "listen": "127.0.0.1:8787",
+  "data_dir": "./data",
+  "retries": 1,
+  "first_byte_timeout_sec": 60,
+  "breaker": {
+    "threshold": 3,
+    "cooldown_sec": 30
+  },
+  "providers": [
+    {
+      "name": "groq",
+      "base_url": "https://api.groq.com/openai/v1",
+      "key_envs": [
+        "GROQ_API_KEY_1",
+        "GROQ_API_KEY_2"
+      ],
+      "rpm": 30,
+      "max_concurrent": 4,
+      "daily_requests": 1000
+    },
+    {
+      "name": "openrouter",
+      "base_url": "https://openrouter.ai/api/v1",
+      "key_envs": [
+        "OPENROUTER_API_KEY"
+      ],
+      "rpm": 20,
+      "max_concurrent": 4,
+      "daily_requests": 200
+    },
+    {
+      "name": "deepseek",
+      "base_url": "https://api.deepseek.com",
+      "key_envs": [
+        "DEEPSEEK_API_KEY"
+      ],
+      "rpm": 60,
+      "max_concurrent": 4,
+      "daily_tokens": 2000000
+    },
+    {
+      "name": "ollama",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "max_concurrent": 1
+    }
+  ],
+  "combos": [
+    {
+      "name": "hermes",
+      "strategy": "last-good",
+      "targets": [
+        {
+          "provider": "groq",
+          "model": "llama-3.3-70b-versatile"
+        },
+        {
+          "provider": "openrouter",
+          "model": "meta-llama/llama-3.3-70b-instruct:free"
+        },
+        {
+          "provider": "deepseek",
+          "model": "deepseek-flash"
+        },
+        {
+          "provider": "ollama",
+          "model": "llama3.1:8b"
+        }
+      ]
+    },
+    {
+      "name": "deepseek",
+      "strategy": "priority",
+      "targets": [
+        {
+          "provider": "deepseek",
+          "model": "deepseek-v4-pro"
+        },
+        {
+          "provider": "deepseek",
+          "model": "deepseek-flash"
+        }
+      ]
+    },
+    {
+      "name": "fast",
+      "strategy": "priority",
+      "targets": [
+        {
+          "provider": "groq",
+          "model": "llama-3.1-8b-instant"
+        },
+        {
+          "provider": "ollama",
+          "model": "llama3.1:8b"
+        }
+      ]
+    }
+  ],
+  "pricing": {
+    "deepseek/deepseek-flash": {
+      "in": 0.3,
+      "out": 1.0
+    },
+    "deepseek/deepseek-v4-pro": {
+      "in": 1.5,
+      "out": 4.0
+    }
+  },
+  "aliases": {
+    "claude-opus-*": "hermes",
+    "claude-sonnet-*": "hermes",
+    "claude-*haiku*": "fast"
+  },
+  "budget": {
+    "daily_usd": 0,
+    "monthly_usd": 0
+  }
+}

@@ -1,0 +1,655 @@
+// Package router picks a target for each request and falls back across
+// targets, keys and retries. Fallback only happens before the first response
+// byte reaches the client, so streams never get spliced.
+package router
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/example/archway/internal/adapter"
+	"github.com/example/archway/internal/config"
+)
+
+var ErrNoCombo = errors.New("unknown model or combo")
+
+// AllFailedError means every target was tried (or skipped) without success.
+type AllFailedError struct{ Reasons []string }
+
+func (e *AllFailedError) Error() string {
+	return "all targets failed: " + strings.Join(e.Reasons, "; ")
+}
+
+type Provider struct {
+	Name    string
+	BaseURL string
+	Adapter adapter.Adapter
+	Keys    *KeyPool
+	Limiter *Limiter
+	Quota   *Quota
+}
+
+type Combo struct {
+	Name         string
+	StrategyName string
+	Targets      []config.Target
+	Strategy     Strategy
+}
+
+// Outcome is the winning upstream response. Close the body when done.
+type Outcome struct {
+	Resp   *http.Response
+	Target config.Target
+	// Trail lists every target considered, in order, ending with the winner
+	// ("groq/m: upstream 500", "deepseek/m: ok"). Length 1 means no fallback.
+	Trail []string
+}
+
+type Options struct {
+	Now   func() time.Time
+	Sleep func(time.Duration) // nil = time.Sleep; tests pass a no-op
+}
+
+type Router struct {
+	hmu       sync.Mutex // guards health
+	health    map[string]*provHealth
+	mu        sync.RWMutex // guards providers, combos, retries, ttfb, pricing (swapped by Reload)
+	now       func() time.Time
+	providers map[string]*Provider
+	combos    map[string]*Combo
+	breaker   *Breaker
+	locks     *lockout
+	retries   int
+	ttfb      time.Duration
+	sleep     func(time.Duration)
+	pricing   map[string]config.Price
+	aliases   []aliasRule
+}
+
+func New(cfg *config.Config, opt Options) *Router {
+	now := opt.Now
+	if now == nil {
+		now = time.Now
+	}
+	sleep := opt.Sleep
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	r := &Router{
+		now:       now,
+		health:    map[string]*provHealth{},
+		providers: map[string]*Provider{},
+		combos:    map[string]*Combo{},
+		breaker:   NewBreaker(cfg.Breaker.Threshold, time.Duration(cfg.Breaker.CooldownSec)*time.Second, now),
+		locks:     newLockout(now),
+		retries:   cfg.Retries,
+		ttfb:      time.Duration(cfg.FirstByteTimeoutSec) * time.Second,
+		sleep:     sleep,
+		pricing:   cfg.Pricing,
+	}
+	r.Reload(cfg)
+	return r
+}
+
+// Reload swaps in a new provider and combo set without dropping live state:
+// breaker, model lockouts, key cooldowns, daily quota counts, in-flight
+// concurrency and last-good choices all carry over for names that remain.
+func (r *Router) Reload(cfg *config.Config) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	provs := map[string]*Provider{}
+	for _, p := range cfg.Providers {
+		np := &Provider{Name: p.Name, BaseURL: p.BaseURL}
+		if old := r.providers[p.Name]; old != nil {
+			old.Keys.SetKeys(p.Keys())
+			old.Limiter.SetLimits(p.RPM, p.MaxConcurrent)
+			old.Quota.SetLimits(p.DailyRequests, p.DailyTokens)
+			np.Adapter, np.Keys, np.Limiter, np.Quota = old.Adapter, old.Keys, old.Limiter, old.Quota
+		} else {
+			np.Adapter = adapter.NewOpenAI()
+			np.Keys = NewKeyPool(p.Keys(), r.now)
+			np.Limiter = NewLimiter(p.RPM, p.MaxConcurrent, r.now)
+			np.Quota = NewQuota(p.DailyRequests, p.DailyTokens, r.now)
+		}
+		provs[p.Name] = np
+	}
+	combos := map[string]*Combo{}
+	for _, c := range cfg.Combos {
+		var prev Strategy
+		if old := r.combos[c.Name]; old != nil && old.StrategyName == c.Strategy {
+			prev = old.Strategy
+		}
+		s := r.newStrategy(c.Strategy, prev, cfg.Pricing)
+		combos[c.Name] = &Combo{Name: c.Name, StrategyName: c.Strategy, Targets: c.Targets, Strategy: s}
+	}
+	r.providers, r.combos = provs, combos
+	r.retries = cfg.Retries
+	r.ttfb = time.Duration(cfg.FirstByteTimeoutSec) * time.Second
+	r.pricing = cfg.Pricing
+	r.aliases = buildAliases(cfg.Aliases)
+}
+
+func (r *Router) prov(name string) *Provider {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.providers[name]
+}
+
+func (r *Router) settings() (int, time.Duration) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.retries, r.ttfb
+}
+
+// SetAdapter swaps a provider's adapter (tests, future adapters).
+func (r *Router) SetAdapter(provider string, a adapter.Adapter) {
+	if p := r.prov(provider); p != nil {
+		p.Adapter = a
+	}
+}
+
+func (r *Router) ComboNames() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]string, 0, len(r.combos)+2)
+	for n := range r.combos {
+		out = append(out, n)
+	}
+	for _, n := range []string{"auto", "auto/cheap"} {
+		if _, ok := r.autoCombo(n); ok && r.combos[n] == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// AddTokens records tokens used by a finished request against the provider's
+// daily quota. Request counts are added by Dispatch itself.
+func (r *Router) AddTokens(provider string, n int64) {
+	if p := r.prov(provider); p != nil {
+		p.Quota.Add(0, n)
+	}
+}
+
+// Seed loads today's usage after a restart.
+func (r *Router) Seed(provider string, req int, tok int64) {
+	if p := r.prov(provider); p != nil {
+		p.Quota.Add(req, tok)
+	}
+}
+
+// Cost returns the USD cost of a request on a target (0 when unpriced).
+func (r *Router) Cost(t config.Target, in, out int64) float64 {
+	r.mu.RLock()
+	pr := r.pricing[t.Provider+"/"+t.Model]
+	r.mu.RUnlock()
+	return (float64(in)*pr.In + float64(out)*pr.Out) / 1e6
+}
+
+func (r *Router) BreakerState(provider string) string { return r.breaker.State(provider) }
+
+// Resolve maps a model name to a combo. Order: a combo by that name, the
+// built-in auto combos, "provider/model" as an ad hoc single target, then
+// aliases (exact names first, then patterns such as "claude-opus-*").
+func (r *Router) Resolve(name string) (*Combo, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if c, ok := r.resolve(name); ok {
+		return c, true
+	}
+	for _, a := range r.aliases {
+		if matchAlias(a.pat, name) {
+			if c, ok := r.resolve(a.target); ok {
+				return c, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func (r *Router) resolve(name string) (*Combo, bool) {
+	if c, ok := r.combos[name]; ok {
+		return c, true
+	}
+	if c, ok := r.autoCombo(name); ok {
+		return c, true
+	}
+	if i := strings.Index(name, "/"); i > 0 {
+		prov, model := name[:i], name[i+1:]
+		if _, ok := r.providers[prov]; ok && model != "" {
+			return &Combo{Name: name, Targets: []config.Target{{Provider: prov, Model: model}}, Strategy: Priority{}}, true
+		}
+	}
+	return nil, false
+}
+
+func (r *Router) Dispatch(ctx context.Context, name string, body []byte) (*Outcome, error) {
+	combo, ok := r.Resolve(name)
+	if !ok {
+		return nil, fmt.Errorf("%w: %q", ErrNoCombo, name)
+	}
+	var reasons []string
+	for _, t := range combo.Strategy.Order(combo.Targets) {
+		p := r.prov(t.Provider)
+		if p == nil {
+			reasons = append(reasons, t.String()+": provider removed")
+			continue
+		}
+		if r.locks.Locked(t) {
+			reasons = append(reasons, t.String()+": model locked out")
+			continue
+		}
+		if p.Quota.Exhausted() {
+			reasons = append(reasons, t.String()+": daily quota exhausted")
+			continue
+		}
+		if !r.breaker.Allow(p.Name) {
+			reasons = append(reasons, t.String()+": circuit open")
+			continue
+		}
+		b, err := rewriteModel(body, t.Model)
+		if err != nil {
+			r.breaker.Neutral(p.Name)
+			return nil, err
+		}
+		out, err := r.tryTarget(ctx, p, t, b)
+		if err == nil {
+			combo.Strategy.Success(t)
+			out.Trail = append(reasons, t.String()+": ok")
+			return out, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		reasons = append(reasons, fmt.Sprintf("%s: %v", t, err))
+	}
+	return nil, &AllFailedError{Reasons: reasons}
+}
+
+func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte) (*Outcome, error) {
+	retries, ttfb := r.settings()
+	attempts := p.Keys.Len() + retries
+	if attempts < 1 {
+		attempts = 1
+	}
+	var last error = errors.New("no attempt made")
+	for i := 0; i < attempts; i++ {
+		if ctx.Err() != nil {
+			r.breaker.Neutral(p.Name)
+			return nil, ctx.Err()
+		}
+		if i > 0 && r.breaker.Blocked(p.Name) {
+			return nil, fmt.Errorf("circuit opened (%v)", last)
+		}
+		idx, key, ok := p.Keys.Pick()
+		if !ok {
+			r.breaker.Neutral(p.Name)
+			return nil, errors.New("all keys cooling down")
+		}
+		release, err := p.Limiter.Acquire()
+		if err != nil {
+			r.breaker.Neutral(p.Name)
+			return nil, err
+		}
+		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb)
+		if err != nil {
+			release()
+			if ctx.Err() != nil {
+				r.breaker.Neutral(p.Name)
+				return nil, ctx.Err()
+			}
+			r.breaker.Failure(p.Name)
+			r.noteErr(p.Name, err.Error())
+			last = err
+			r.backoff(i)
+			continue
+		}
+		now := r.now()
+		if ri, ok := ParseRate(resp.Header, now); ok {
+			p.Keys.Observe(key, ri)
+		}
+		code := resp.StatusCode
+		switch {
+		case code >= 200 && code < 300:
+			r.breaker.Success(p.Name)
+			r.noteOK(p.Name)
+			p.Quota.Add(1, 0)
+			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
+			return &Outcome{Resp: resp, Target: t}, nil
+		case code == http.StatusTooManyRequests:
+			p.Keys.Cooldown(idx, retryAfter(resp, now))
+			r.breaker.Neutral(p.Name)
+			last = fmt.Errorf("key %d rate limited (429)", idx+1)
+			r.noteIssue(p.Name, last.Error())
+		case code == http.StatusUnauthorized || code == http.StatusForbidden:
+			p.Keys.Cooldown(idx, 10*time.Minute)
+			r.breaker.Neutral(p.Name)
+			last = fmt.Errorf("key %d rejected (%d)", idx+1, code)
+			r.noteIssue(p.Name, last.Error())
+		case code == http.StatusNotFound:
+			r.locks.Lock(t, 5*time.Minute)
+			r.breaker.Neutral(p.Name)
+			drain(resp)
+			cancel()
+			release()
+			return nil, errors.New("model not found upstream (locked out 5m)")
+		case code >= 500:
+			r.breaker.Failure(p.Name)
+			last = fmt.Errorf("upstream %d", code)
+			r.noteErr(p.Name, last.Error())
+			drain(resp)
+			cancel()
+			release()
+			r.backoff(i)
+			continue
+		default:
+			// Other 4xx are the client's problem: pass them through unchanged.
+			r.breaker.Success(p.Name)
+			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
+			return &Outcome{Resp: resp, Target: t}, nil
+		}
+		drain(resp)
+		cancel()
+		release()
+	}
+	return nil, last
+}
+
+// attempt performs one upstream call. For 2xx it waits for the first body
+// byte (bounded by the first-byte timeout) so a dead stream can still fall
+// back. The returned cancel must be called when the body is finished.
+func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb time.Duration) (*http.Response, context.CancelFunc, error) {
+	actx, cancel := context.WithCancel(ctx)
+	timer := time.AfterFunc(ttfb, cancel)
+	resp, err := p.Adapter.Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body})
+	if err != nil {
+		timer.Stop()
+		cancel()
+		return nil, nil, err
+	}
+	if resp.StatusCode/100 == 2 {
+		br := bufio.NewReader(resp.Body)
+		if _, perr := br.Peek(1); perr != nil {
+			timer.Stop()
+			resp.Body.Close()
+			cancel()
+			return nil, nil, fmt.Errorf("no response bytes: %w", perr)
+		}
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{br, resp.Body}
+	}
+	timer.Stop()
+	return resp, cancel, nil
+}
+
+func (r *Router) backoff(i int) {
+	d := 100 * time.Millisecond << uint(i)
+	if d > 2*time.Second {
+		d = 2 * time.Second
+	}
+	r.sleep(d)
+}
+
+func drain(resp *http.Response) {
+	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+	resp.Body.Close()
+}
+
+// retryAfter picks how long to cool a rate-limited key: the Retry-After
+// header, else the provider's x-ratelimit reset header, else 30 seconds.
+func retryAfter(resp *http.Response, now time.Time) time.Duration {
+	if v := resp.Header.Get("Retry-After"); v != "" {
+		if s, err := strconv.Atoi(v); err == nil && s > 0 && s <= 3600 {
+			return time.Duration(s) * time.Second
+		}
+	}
+	if ri, _ := ParseRate(resp.Header, now); !ri.ResetReq.IsZero() || !ri.ResetTok.IsZero() {
+		end := ri.ResetReq
+		if ri.ResetTok.After(end) {
+			end = ri.ResetTok
+		}
+		if d := end.Sub(now); d > 0 && d <= time.Hour {
+			return d + time.Second
+		}
+	}
+	return 30 * time.Second
+}
+
+type respBody struct {
+	io.ReadCloser
+	after []func()
+	once  sync.Once
+}
+
+func (b *respBody) Close() error {
+	var err error
+	b.once.Do(func() {
+		err = b.ReadCloser.Close()
+		for _, f := range b.after {
+			f()
+		}
+	})
+	return err
+}
+
+func rewriteModel(body []byte, model string) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, fmt.Errorf("invalid JSON body: %w", err)
+	}
+	mb, _ := json.Marshal(model)
+	m["model"] = mb
+	return json.Marshal(m)
+}
+
+// ---- Read-only status for the admin UI ----
+
+type ProviderStatus struct {
+	Name          string `json:"name"`
+	BaseURL       string `json:"base_url"`
+	Breaker       string `json:"breaker"`
+	Keys          int    `json:"keys"`
+	KeysCooling   int    `json:"keys_cooling"`
+	Inflight      int    `json:"inflight"`
+	TodayRequests int    `json:"today_requests"`
+	TodayTokens   int64  `json:"today_tokens"`
+	DailyRequests int    `json:"daily_requests"`
+	DailyTokens   int64  `json:"daily_tokens"`
+	// Headroom comes from the provider's own rate-limit headers (-1 = not reported).
+	HasHeadroom bool  `json:"has_headroom"`
+	RemRequests int64 `json:"rem_requests"`
+	RemTokens   int64 `json:"rem_tokens"`
+	ResetInSec  int   `json:"reset_in_sec"`
+	HeadroomKey int   `json:"headroom_key"`
+	// State is untested, healthy, degraded, limited, open or probing.
+	State       string `json:"state"`
+	LastOK      string `json:"last_ok"`
+	LastIssue   string `json:"last_issue"`
+	LastIssueAt string `json:"last_issue_at"`
+}
+
+type TargetStatus struct {
+	State          string `json:"state"`
+	Target         string `json:"target"`
+	Breaker        string `json:"breaker"`
+	LockedOut      bool   `json:"locked_out"`
+	QuotaExhausted bool   `json:"quota_exhausted"`
+	NoKeys         bool   `json:"no_keys"`
+}
+
+type ComboStatus struct {
+	Name     string         `json:"name"`
+	Strategy string         `json:"strategy"`
+	Targets  []TargetStatus `json:"targets"`
+}
+
+func (r *Router) Providers() []ProviderStatus {
+	r.mu.RLock()
+	snap := make([]*Provider, 0, len(r.providers))
+	for _, p := range r.providers {
+		snap = append(snap, p)
+	}
+	r.mu.RUnlock()
+	out := []ProviderStatus{}
+	for _, p := range snap {
+		req, tok := p.Quota.Usage()
+		mr, mt := p.Quota.Limits()
+		ps := ProviderStatus{
+			Name: p.Name, BaseURL: p.BaseURL, Breaker: r.breaker.State(p.Name),
+			Keys: p.Keys.Len(), KeysCooling: p.Keys.Cooling(), Inflight: p.Limiter.Inflight(),
+			TodayRequests: req, TodayTokens: tok, DailyRequests: mr, DailyTokens: mt,
+			RemRequests: -1, RemTokens: -1,
+		}
+		ps.State, ps.LastOK, ps.LastIssue, ps.LastIssueAt = r.providerState(p.Name)
+		if ri, key, ok := p.Keys.Headroom(); ok {
+			ps.HasHeadroom, ps.RemRequests, ps.RemTokens, ps.HeadroomKey = true, ri.RemReq, ri.RemTok, key
+			end := ri.ResetReq
+			if ri.ResetTok.After(end) {
+				end = ri.ResetTok
+			}
+			if d := end.Sub(r.now()); d > 0 {
+				ps.ResetInSec = int(d.Seconds()) + 1
+			}
+		}
+		out = append(out, ps)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+func (r *Router) Combos() []ComboStatus {
+	r.mu.RLock()
+	csnap := make([]*Combo, 0, len(r.combos))
+	for _, c := range r.combos {
+		csnap = append(csnap, c)
+	}
+	r.mu.RUnlock()
+	out := []ComboStatus{}
+	for _, c := range csnap {
+		cs := ComboStatus{Name: c.Name, Strategy: c.StrategyName, Targets: []TargetStatus{}}
+		for _, t := range c.Strategy.Order(c.Targets) { // shown in the order they would be tried now
+			p := r.prov(t.Provider)
+			st, _, _, _ := r.providerState(t.Provider)
+			ts := TargetStatus{State: st, Target: t.String(), Breaker: r.breaker.State(t.Provider), LockedOut: r.locks.Locked(t)}
+			if p != nil {
+				ts.QuotaExhausted, ts.NoKeys = p.Quota.Exhausted(), p.Keys.Len() == 0
+			}
+			cs.Targets = append(cs.Targets, ts)
+		}
+		out = append(out, cs)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// ---- Provider health memory (what the UI shows as status) ----
+
+type provHealth struct {
+	okAt, errAt, issueAt time.Time
+	errMsg, issueMsg     string
+}
+
+func (r *Router) h(name string) *provHealth {
+	if r.health[name] == nil {
+		r.health[name] = &provHealth{}
+	}
+	return r.health[name]
+}
+
+func (r *Router) noteOK(name string) {
+	r.hmu.Lock()
+	r.h(name).okAt = r.now()
+	r.hmu.Unlock()
+}
+
+// noteErr records a real failure (5xx, timeout, broken stream).
+func (r *Router) noteErr(name, msg string) {
+	r.hmu.Lock()
+	x := r.h(name)
+	x.errAt, x.errMsg = r.now(), msg
+	r.hmu.Unlock()
+}
+
+// noteIssue records a limit or key problem (429, 401, 403): worth showing,
+// but not a sign the provider itself is unhealthy.
+func (r *Router) noteIssue(name, msg string) {
+	r.hmu.Lock()
+	x := r.h(name)
+	x.issueAt, x.issueMsg = r.now(), msg
+	r.hmu.Unlock()
+}
+
+// SeedOK restores the last-success time after a restart from the request log.
+func (r *Router) SeedOK(name string, t time.Time) {
+	r.hmu.Lock()
+	if x := r.h(name); t.After(x.okAt) {
+		x.okAt = t
+	}
+	r.hmu.Unlock()
+}
+
+// providerState is one of: untested, healthy, degraded, limited, open, probing.
+func (r *Router) providerState(name string) (state, lastOK, lastIssue, lastIssueAt string) {
+	r.hmu.Lock()
+	x := *r.h(name)
+	r.hmu.Unlock()
+	ts := func(t time.Time) string {
+		if t.IsZero() {
+			return ""
+		}
+		return t.UTC().Format(time.RFC3339)
+	}
+	lastOK = ts(x.okAt)
+	msg, at := x.errMsg, x.errAt
+	if x.issueAt.After(at) {
+		msg, at = x.issueMsg, x.issueAt
+	}
+	lastIssue, lastIssueAt = msg, ts(at)
+	switch b := r.breaker.State(name); {
+	case b == "open":
+		return "open", lastOK, lastIssue, lastIssueAt
+	case b == "half-open":
+		return "probing", lastOK, lastIssue, lastIssueAt
+	}
+	latest := x.okAt
+	state = "healthy"
+	if x.errAt.After(latest) {
+		latest, state = x.errAt, "degraded"
+	}
+	if x.issueAt.After(latest) {
+		latest, state = x.issueAt, "limited"
+	}
+	if latest.IsZero() {
+		state = "untested"
+	}
+	return state, lastOK, lastIssue, lastIssueAt
+}
+
+// Models asks a provider which models it offers, using one of its keys.
+func (r *Router) Models(ctx context.Context, provider string) ([]string, error) {
+	p := r.prov(provider)
+	if p == nil {
+		return nil, fmt.Errorf("unknown provider %q", provider)
+	}
+	oa, ok := p.Adapter.(*adapter.OpenAI)
+	if !ok {
+		return nil, errors.New("this provider type cannot list models")
+	}
+	_, key, ok := p.Keys.Pick()
+	if !ok {
+		return nil, errors.New("no usable key (none configured, or all cooling down)")
+	}
+	return oa.Models(ctx, p.BaseURL, key)
+}

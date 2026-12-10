@@ -1,0 +1,12 @@
+services:
+  archway:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"   # loopback only; use a TLS reverse proxy for remote access
+    env_file: .env               # GROQ_API_KEY_1=..., DEEPSEEK_API_KEY=..., ARCHWAY_ADMIN_TOKEN=..., ARCHWAY_MASTER_KEY=...
+    volumes:
+      - ./config.json:/config.json:ro
+      - archway-state:/state
+volumes:
+  archway-state:

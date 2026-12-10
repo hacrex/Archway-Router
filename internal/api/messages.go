@@ -1,0 +1,197 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/example/archway/internal/anthropic"
+	"github.com/example/archway/internal/auth"
+	"github.com/example/archway/internal/router"
+	"github.com/example/archway/internal/store"
+)
+
+// messages serves the Anthropic Messages API on top of the OpenAI adapters,
+// so Claude Code (ANTHROPIC_BASE_URL) and similar clients can use any provider.
+func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	start := time.Now()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeAnthropicErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
+		return
+	}
+	var req anthropic.Request
+	if err := json.Unmarshal(raw, &req); err != nil || req.Model == "" {
+		writeAnthropicErr(w, http.StatusBadRequest, "body must be JSON with a model field")
+		return
+	}
+	if !k.Allows(req.Model) {
+		writeAnthropicErr(w, http.StatusForbidden, "this key may not use that model")
+		return
+	}
+	oai, err := anthropic.ToOpenAI(&req, s.StreamUsage)
+	if err != nil {
+		writeAnthropicErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: req.Model, Stream: req.Stream}
+	defer func() {
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		if err := s.Store.LogRequest(rec); err != nil {
+			s.Log.Error("request log write failed", "err", err)
+		}
+	}()
+
+	if msg := s.Budget.Check(); msg != "" {
+		rec.Status, rec.Err = http.StatusPaymentRequired, msg
+		writeAnthropicErr(w, rec.Status, msg)
+		return
+	}
+	out, err := s.Router.Dispatch(r.Context(), req.Model, oai)
+	if err != nil {
+		var af *router.AllFailedError
+		switch {
+		case errors.Is(err, router.ErrNoCombo):
+			rec.Status = http.StatusNotFound
+		case errors.Is(err, context.Canceled):
+			rec.Status = 499
+		case errors.As(err, &af):
+			rec.Status = http.StatusServiceUnavailable
+		default:
+			rec.Status = http.StatusBadRequest
+		}
+		rec.Err = err.Error()
+		if af != nil {
+			rec.Trail = af.Reasons
+		}
+		if rec.Status != 499 {
+			writeAnthropicErr(w, rec.Status, err.Error())
+		}
+		return
+	}
+	defer out.Resp.Body.Close()
+	rec.Target = out.Target.String()
+	rec.Status = out.Resp.StatusCode
+	if len(out.Trail) > 1 {
+		rec.Trail = out.Trail
+	}
+
+	if out.Resp.StatusCode/100 != 2 {
+		b, _ := io.ReadAll(io.LimitReader(out.Resp.Body, 64<<10))
+		msg := upstreamMessage(b)
+		rec.Err = msg
+		writeAnthropicErr(w, out.Resp.StatusCode, msg)
+		return
+	}
+
+	tap := &usageTap{stream: req.Stream}
+	src := io.TeeReader(out.Resp.Body, tap)
+	w.Header().Set("X-Archway-Target", rec.Target)
+
+	if !req.Stream {
+		body, err := io.ReadAll(io.LimitReader(src, 16<<20))
+		if err != nil {
+			rec.Status, rec.Err = http.StatusBadGateway, err.Error()
+			writeAnthropicErr(w, rec.Status, "upstream read failed")
+			return
+		}
+		conv, err := anthropic.ConvertResponse(body, req.Model)
+		if err != nil {
+			rec.Status, rec.Err = http.StatusBadGateway, err.Error()
+			writeAnthropicErr(w, rec.Status, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		n, _ := w.Write(conv)
+		rec.Bytes = int64(n)
+	} else {
+		h := w.Header()
+		h.Set("Content-Type", "text/event-stream")
+		h.Set("Cache-Control", "no-cache")
+		h.Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		f, _ := w.(http.Flusher)
+		cw := &countWriter{w: w}
+		sc := anthropic.NewStreamConverter(cw, func() {
+			if f != nil {
+				f.Flush()
+			}
+		}, req.Model)
+		if err := sc.Run(src); err != nil && r.Context().Err() == nil {
+			rec.Err = "stream interrupted: " + err.Error()
+		}
+		rec.Bytes = cw.n
+	}
+	rec.TokensIn, rec.TokensOut = tap.Result()
+	rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
+	s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+}
+
+// countTokens gives Claude Code the rough number it asks for. It is an
+// estimate (about 4 bytes per token), not a tokenizer.
+func (s *Server) countTokens(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeAnthropicErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]int{"input_tokens": len(raw)/4 + 1})
+}
+
+type countWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func upstreamMessage(b []byte) string {
+	var e struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(b, &e) == nil {
+		if e.Error.Message != "" {
+			return e.Error.Message
+		}
+		if e.Message != "" {
+			return e.Message
+		}
+	}
+	if len(b) > 300 {
+		b = b[:300]
+	}
+	return string(b)
+}
+
+func writeAnthropicErr(w http.ResponseWriter, status int, msg string) {
+	typ := "api_error"
+	switch status {
+	case 400, 413:
+		typ = "invalid_request_error"
+	case 401:
+		typ = "authentication_error"
+	case 403:
+		typ = "permission_error"
+	case 404:
+		typ = "not_found_error"
+	case 429:
+		typ = "rate_limit_error"
+	case 503, 529:
+		typ = "overloaded_error"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": map[string]any{"type": typ, "message": msg}})
+}
