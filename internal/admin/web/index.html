@@ -9,31 +9,45 @@
 <body>
 <a id="skip" class="skip" href="#main">Skip to content</a>
 <noscript><p class="notice warn">This dashboard needs JavaScript. Everything it does is also available from the CLI: <code>archway stats</code>, <code>archway keys list</code>, <code>archway doctor</code>.</p></noscript>
+
 <div id="login" class="login hidden">
-  <form id="login-form" class="card login-card">
-    <h1><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V11a9 9 0 0 1 18 0v10"/><path d="M8 21v-9.5a4 4 0 0 1 8 0V21"/></svg> Archway</h1>
-    <p class="muted">Enter the admin token (the value of <code>ARCHWAY_ADMIN_TOKEN</code>).</p>
-    <label for="token">Admin token</label>
-    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
-    <p id="login-error" class="error" role="alert"></p>
-    <button class="btn primary" type="submit">Sign in</button>
-  </form>
+  <div class="login-wrap">
+    <div class="login-card">
+      <div class="brand">
+        <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V11a9 9 0 0 1 18 0v10"/><path d="M8 21v-9.5a4 4 0 0 1 8 0V21"/></svg>
+        <span>Archway</span>
+      </div>
+      <h1>Sign in</h1>
+      <p class="muted">Enter the admin token (<code>ARCHWAY_ADMIN_TOKEN</code>).</p>
+      <form id="login-form" class="login-form">
+        <label for="token">Admin token</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" required placeholder="lr-...">
+        <p id="login-error" class="error" role="alert"></p>
+        <button class="btn primary" type="submit">Enter dashboard</button>
+      </form>
+    </div>
+  </div>
 </div>
 
 <div id="app" class="app hidden">
   <aside class="side">
-    <div class="brand"><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V11a9 9 0 0 1 18 0v10"/><path d="M8 21v-9.5a4 4 0 0 1 8 0V21"/></svg> Archway</div>
+    <div class="brand">
+      <svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V11a9 9 0 0 1 18 0v10"/><path d="M8 21v-9.5a4 4 0 0 1 8 0V21"/></svg>
+      <span>Archway</span>
+    </div>
     <nav id="nav" aria-label="Main">
-      <a href="#/overview" data-page="overview">Overview</a>
-      <a href="#/providers" data-page="providers">Providers</a>
-      <a href="#/combos" data-page="combos">Combos</a>
-      <a href="#/keys" data-page="keys">Client keys</a>
-      <a href="#/requests" data-page="requests">Requests</a>
-      <a href="#/playground" data-page="playground">Playground</a>
-      <a href="#/freetiers" data-page="freetiers">Free tiers</a>
-      <a href="#/connect" data-page="connect">Connect</a>
+      <a href="#/overview" data-page="overview"><span class="nav-label">Overview</span></a>
+      <a href="#/providers" data-page="providers"><span class="nav-label">Providers</span></a>
+      <a href="#/combos" data-page="combos"><span class="nav-label">Combos</span></a>
+      <a href="#/keys" data-page="keys"><span class="nav-label">Client keys</span></a>
+      <a href="#/requests" data-page="requests"><span class="nav-label">Requests</span></a>
+      <a href="#/playground" data-page="playground"><span class="nav-label">Playground</span></a>
+      <a href="#/freetiers" data-page="freetiers"><span class="nav-label">Free tiers</span></a>
+      <a href="#/connect" data-page="connect"><span class="nav-label">Connect</span></a>
     </nav>
-    <button id="logout" class="btn ghost">Sign out</button>
+    <div class="side-footer">
+      <button id="logout" class="btn ghost">Sign out</button>
+    </div>
   </aside>
   <main id="main" class="main" tabindex="-1"></main>
 </div>

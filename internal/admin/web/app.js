@@ -22,13 +22,35 @@ function h(tag, props, ...kids) {
   return el;
 }
 
-function toast(msg) {
+// ---------- toast ----------
+
+function toast(msg, kind) {
   const t = $("toast");
   t.textContent = msg;
+  t.classList.toggle("err", kind === "err");
   t.classList.add("show");
   clearTimeout(toast.t);
-  toast.t = setTimeout(() => t.classList.remove("show"), 2200);
+  toast.t = setTimeout(() => t.classList.remove("show"), 2400);
 }
+
+// ---------- top progress bar (CSSOM widths, CSP-safe) ----------
+
+const progress = (() => {
+  const el = document.createElement("div");
+  el.className = "progress";
+  el.setAttribute("aria-hidden", "true");
+  const bar = document.createElement("i");
+  el.append(bar);
+  document.body.append(el);
+  let n = 0;
+  return {
+    start() { n++; el.classList.add("on"); bar.style.width = "12%"; },
+    step() { bar.style.width = "72%"; },
+    done() { n = Math.max(0, n - 1); if (!n) { bar.style.width = "100%"; setTimeout(() => { if (!n) { el.classList.remove("on"); bar.style.width = "0"; } }, 180); } },
+  };
+})();
+
+// ---------- api ----------
 
 async function api(path, opts = {}) {
   const res = await fetch("/admin/api/" + path, {
@@ -42,16 +64,34 @@ async function api(path, opts = {}) {
   return data;
 }
 
+// apiBusy wraps an async page section with the progress bar so long loads feel alive.
+async function apiBusy(run) {
+  progress.start();
+  try { return await run(); } finally { progress.done(); }
+}
+
+// busyBtn disables a button and swaps its label while a task runs.
+async function busyBtn(btn, label, run) {
+  if (btn.disabled) return;
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = label;
+  try { return await run(); }
+  finally { btn.disabled = false; btn.textContent = old; }
+}
+
 function copy(text) {
   const done = () => toast("Copied");
-  if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => toast("Copy failed, select the text instead"));
-  else toast("Copy not available here, select the text instead");
+  if (navigator.clipboard) navigator.clipboard.writeText(text).then(done, () => toast("Copy failed, select the text instead", "err"));
+  else toast("Copy not available here, select the text instead", "err");
 }
+
+// ---------- formatting ----------
 
 const fmt = (n) => Number(n || 0).toLocaleString();
 const money = (n) => "$" + Number(n || 0).toFixed(n >= 1 ? 2 : 4);
 const ago = (iso) => {
   const s = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+  if (s < 10) return "just now";
   if (s < 60) return Math.floor(s) + "s ago";
   if (s < 3600) return Math.floor(s / 60) + "m ago";
   if (s < 86400) return Math.floor(s / 3600) + "h ago";
@@ -68,6 +108,15 @@ const svgEl = (tag, attrs, ...kids) => {
   kids.forEach((k) => el.append(k));
   return el;
 };
+
+// Empty state with an icon and an action link, so blank pages teach instead of stare.
+function emptyState(title, hint, linkText, linkHash) {
+  return h("div", { class: "empty" },
+    h("div", { class: "empty-title" }, title),
+    hint && h("div", { class: "muted sub" }, hint),
+    linkText && h("a", { class: "btn small", href: linkHash }, linkText));
+}
+
 // A combo as a path: stops in the order a request would try them.
 function track(targets) {
   return h("ol", { class: "track" }, targets.map((t) => {
@@ -108,7 +157,7 @@ function bar(used, limit) {
 const opened = new Set(); // expanded detail rows survive refreshes
 
 function table(cols, rows, empty, opts = {}) {
-  if (!rows.length) return h("div", { class: "empty" }, empty);
+  if (!rows.length) return typeof empty === "string" ? emptyState(empty) : empty;
   const body = h("tbody");
   rows.forEach((r) => {
     const tr = h("tr", {}, cols.map((c) => h("td", { class: c.num ? "num" : "", "data-label": c.label || false }, c.render(r))));
@@ -132,7 +181,8 @@ function table(cols, rows, empty, opts = {}) {
 }
 
 const head = (title, sub, ...actions) => h("div", { class: "page-head" }, h("div", {}, h("h1", {}, title), sub && h("div", { class: "muted" }, sub)), h("div", { class: "row" }, actions));
-const stat = (label, value, sub) => h("div", { class: "card stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub && h("div", { class: "sub" }, sub));
+const card = (title, ...kids) => h("div", { class: "card pad" }, title && h("h2", {}, title), ...kids);
+const stat = (label, value, sub) => h("div", { class: "stat" }, h("div", { class: "label" }, label), h("div", { class: "value" }, value), sub && h("div", { class: "sub" }, sub));
 
 // ---------- pages ----------
 
@@ -151,7 +201,7 @@ function sparkline(series) {
       svgEl("title", {}, when + ": " + plural(b.requests, "request") + (b.errors ? ", " + plural(b.errors, "error") : ""))));
     if (he) svg.append(svgEl("rect", { x: i * bw + 1, y: H - he, width: Math.max(1, bw - 2), height: he, class: "sp-err" }));
   });
-  return h("div", { class: "spark" }, svg, h("div", { class: "spark-axis muted sub" }, h("span", {}, "24h ago"), h("span", {}, "peak " + fmt(max) + "/h"), h("span", {}, "now")));
+  return h("div", { class: "spark" }, svg, h("div", { class: "spark-axis" }, h("span", {}, "24h ago"), h("span", {}, "peak " + fmt(max) + "/h"), h("span", {}, "now")));
 }
 
 function budgetText(b) {
@@ -175,7 +225,7 @@ async function budgetEditor(cur) {
         daily_usd: parseFloat(daily.value) || 0, monthly_usd: parseFloat(monthly.value) || 0,
         warning_pct: parseFloat(warn.value) || 80, keys: b.keys, combos: b.combos } } });
       toast("Budget saved");
-    } catch (err) { toast(err.message); }
+    } catch (err) { toast(err.message, "err"); }
   };
   const daily = h("input", { id: "bdaily", type: "number", min: "0", step: "0.5", placeholder: "0", value: b.daily_usd || "" });
   const monthly = h("input", { id: "bmonthly", type: "number", min: "0", step: "0.5", placeholder: "0", value: b.monthly_usd || "" });
@@ -208,7 +258,7 @@ async function budgetEditor(cur) {
   newCombo.addEventListener("change", async () => { if (!newCombo.value) return; b.combos[newCombo.value] = { daily_usd: 0, monthly_usd: 0 }; await save(); route(); });
   const keyCaps = Object.keys(b.keys).sort().map((id) => capRow("key", id, b.keys[id]));
   const comboCaps = Object.keys(b.combos).sort().map((n) => capRow("combo", n, b.combos[n]));
-  return h("details", { class: "card" }, h("summary", {}, "Budget caps"),
+  return h("details", { class: "card pad details-card" }, h("summary", {}, "Budget caps"),
     h("div", { class: "grid four" },
       h("div", {}, h("label", { for: "bdaily" }, "Global daily USD"), daily),
       h("div", {}, h("label", { for: "bmonthly" }, "Global monthly USD"), monthly),
@@ -234,23 +284,23 @@ pages.overview = async () => {
   const allDone = steps.every((x) => x[0]);
   return h("div", { class: "stack" },
     head("Overview", "Last 24 hours"),
-    h("div", { class: "grid stats" },
+    h("div", { class: "stats" },
       stat("Requests", fmt(t.Requests), errSub),
       stat("Success rate", okRate, counted > 0 ? "provider failures only" : "no requests yet"),
       stat("Tokens", fmt(t.TokensIn + t.TokensOut), fmt(t.TokensIn) + " in, " + fmt(t.TokensOut) + " out"),
       stat("Cost", money(t.CostUSD), budgetText(o.budget) || "from your pricing table")),
     o.budget && (o.budget.daily_usd > 0 && o.budget.spent_day >= o.budget.daily_usd || o.budget.monthly_usd > 0 && o.budget.spent_month >= o.budget.monthly_usd) &&
-      h("p", { class: "notice", role: "alert" }, "Budget limit reached. Requests fall back to free targets where one exists; otherwise they are refused until it resets (00:00 UTC for the daily cap, the 1st of the month for the monthly cap)."),
+      h("p", { class: "notice bad", role: "alert" }, "Budget limit reached. Requests fall back to free targets where one exists; otherwise they are refused until it resets (00:00 UTC for the daily cap, the 1st of the month for the monthly cap)."),
     o.budget && o.budget.warning && h("p", { class: "notice warn", role: "status" }, "Budget warning: " + o.budget.warning),
     await budgetEditor(o.budget),
-    !allDone && h("div", { class: "card" }, h("h2", {}, "Get started"),
+    !allDone && card("Get started",
       h("ul", { class: "checklist" }, steps.map(([done, title, hint, link]) =>
-        h("li", { class: done ? "done" : "" }, h("span", { class: "tick" }, done ? "✓" : ""),
+        h("li", { class: done ? "done" : "" }, h("span", { class: "tick", "aria-hidden": "true" }, done ? "✓" : ""),
           h("div", {}, h("a", { href: link }, title), h("div", { class: "hint" }, hint)))))),
-    combos.length > 0 && h("div", { class: "card" }, h("h2", {}, "Routes"),
-      combos.map((c) => h("div", { class: "route" }, h("div", { class: "route-head" }, h("h3", {}, c.name), h("span", { class: "muted sub" }, stratText(c.strategy))), track(c.targets)))),
-    h("div", { class: "card" }, h("h2", {}, "Requests per hour"), t.Requests ? sparkline(o.series || []) : h("div", { class: "empty" }, "No requests yet.")),
-    h("div", { class: "card" }, h("h2", {}, "Traffic by target"),
+    combos.length > 0 && card("Routes",
+      combos.map((c) => h("div", { class: "route" }, h("div", { class: "route-head" }, h("h3", {}, c.name), h("span", { class: "sub" }, stratText(c.strategy))), track(c.targets)))),
+    card("Requests per hour", t.Requests ? sparkline(o.series || []) : emptyState("No requests yet.", "Point a client at the router or try the Playground.", "Open Playground", "#/playground")),
+    card("Traffic by target",
       table([
         { label: "Target", render: (r) => h("span", { class: "mono" }, r.Target) },
         { label: "Requests", num: 1, render: (r) => fmt(r.Requests) },
@@ -259,8 +309,8 @@ pages.overview = async () => {
         { label: "Tokens", num: 1, render: (r) => fmt(r.TokensIn + r.TokensOut) },
         { label: "Cost", num: 1, render: (r) => money(r.CostUSD) },
         { label: "Avg latency", num: 1, render: (r) => r.AvgLatency + " ms" },
-      ], o.targets, "No requests yet.", { label: "Traffic by target" })),
-    h("div", { class: "card" }, h("h2", {}, "Traffic by client key"),
+      ], o.targets, "Nothing here yet.", { label: "Traffic by target" })),
+    card("Traffic by client key",
       table([
         { label: "Client", render: (c) => c.name || c.key_id || "(admin test)" },
         { label: "Requests", num: 1, render: (c) => fmt(c.requests) },
@@ -268,8 +318,8 @@ pages.overview = async () => {
         { label: "Tokens", num: 1, render: (c) => fmt(c.tokens) },
         { label: "Cost", num: 1, render: (c) => money(c.cost_usd) },
         { label: "Last used", render: (c) => c.last_used ? ago(c.last_used) : "never" },
-      ], o.clients || [], "No requests yet.", { label: "Traffic by client key" })),
-    h("div", { class: "card" }, h("h2", {}, "Provider health"), providerTable(o.providers)));
+      ], o.clients || [], "Nothing here yet.", { label: "Traffic by client key" })),
+    card("Provider health", providerTable(o.providers)));
 };
 
 // Headroom comes from the provider's own x-ratelimit-* headers, so it shows
@@ -372,18 +422,16 @@ pages.providers = async () => {
   const formError = h("p", { class: "error", role: "alert" });
 
   const detectOut = h("div");
-  const detectBtn = h("button", { class: "btn", type: "button", onclick: async () => {
-    detectBtn.disabled = true; detectBtn.textContent = "Looking...";
+  const detectBtn = h("button", { class: "btn", type: "button", onclick: (ev) => busyBtn(ev.currentTarget, "Looking...", async () => {
     try {
       const found = (await api("discover")).filter((d) => !cfg.providers.some((p) => p.base_url === d.base_url));
-      detectOut.replaceChildren(h("div", { class: "card" }, h("h2", {}, "Local servers"),
+      detectOut.replaceChildren(card("Local servers",
         found.length ? found.map((d) => h("div", { class: "row" },
           h("strong", {}, d.name), h("span", { class: "muted mono" }, d.base_url), h("span", { class: "muted sub" }, plural(d.models.length, "model")),
-          h("button", { class: "btn", type: "button", onclick: () => { editingProvider = null; providerDraft = { name: d.name, base_url: d.base_url, rpm: 0, max_concurrent: 0, daily_requests: 0, daily_tokens: 0, fresh: true }; focusAfter = "pform"; route(); } }, "Add")))
+          h("button", { class: "btn small", type: "button", onclick: () => { editingProvider = null; providerDraft = { name: d.name, base_url: d.base_url, rpm: 0, max_concurrent: 0, daily_requests: 0, daily_tokens: 0, fresh: true }; focusAfter = "pform"; route(); } }, "Add")))
           : h("p", { class: "muted" }, "Nothing new found. Checked Ollama (11434), LM Studio (1234) and llama.cpp (8080) on this computer.")));
-    } catch (e) { toast(e.message); }
-    detectBtn.disabled = false; detectBtn.textContent = "Detect local servers";
-  } }, "Detect local servers");
+    } catch (e) { toast(e.message, "err"); }
+  }) }, "Detect local servers");
   const rows = cfg.providers.map((p) => Object.assign({}, p, { st: st[p.name] || {} }));
   const list = table([
     { label: "Provider", render: (p) => h("div", {}, h("strong", {}, p.name), h("div", { class: "muted mono" }, p.base_url)) },
@@ -393,20 +441,20 @@ pages.providers = async () => {
     { label: "Headroom", render: (p) => headroom(p.st.name ? p.st : null) },
     { label: "Today", render: (p) => h("div", {}, h("div", {}, fmt(p.st.today_requests) + (p.daily_requests ? " / " + fmt(p.daily_requests) : "") + " req"), bar(p.st.today_requests || 0, p.daily_requests)) },
     { label: "", render: (p) => h("div", { class: "row" },
-      p.source === "ui" && h("button", { class: "btn", onclick: () => { editingProvider = p.name; providerDraft = null; focusAfter = "pform"; route(); } }, "Edit"),
-      h("button", { class: "btn", title: "Copy these settings into a new UI-managed provider", onclick: () => { editingProvider = null; providerDraft = p; focusAfter = "pform"; route(); } }, "Duplicate"),
-      p.source === "ui" && 
-      h("button", { class: "btn danger", onclick: async () => {
+      p.source === "ui" && h("button", { class: "btn small", onclick: () => { editingProvider = p.name; providerDraft = null; focusAfter = "pform"; route(); } }, "Edit"),
+      h("button", { class: "btn small", title: "Copy these settings into a new UI-managed provider", onclick: () => { editingProvider = null; providerDraft = p; focusAfter = "pform"; route(); } }, "Duplicate"),
+      p.source === "ui" &&
+      h("button", { class: "btn danger small", onclick: async () => {
         if (!confirm("Delete provider " + p.name + "? Its stored keys are erased.")) return;
-        try { await api("providers/" + encodeURIComponent(p.name), { method: "DELETE" }); toast("Provider deleted"); route(); } catch (err) { toast(err.message); }
+        try { await api("providers/" + encodeURIComponent(p.name), { method: "DELETE" }); toast("Provider deleted"); route(); } catch (err) { toast(err.message, "err"); }
       } }, "Delete")) },
   ], rows, "No providers yet. Add one below.", { label: "Providers" });
 
   return h("div", { class: "stack" },
     head("Providers", "Quotas reset at 00:00 UTC. Changes apply immediately, no restart.", detectBtn),
     detectOut,
-    h("div", { class: "card" }, list),
-    h("form", { class: "card", id: "pform", onsubmit: save },
+    h("div", { class: "card pad" }, list),
+    h("form", { class: "card pad", id: "pform", onsubmit: save },
       h("h2", {}, cur ? "Edit " + cur.name : dup ? (dup.fresh ? "Add " + dup.name : "Duplicate " + dup.name) : "Add a provider"),
       dup && !dup.fresh && h("p", { class: "notice" }, "Settings copied from " + dup.name + ". Keys are never copied: paste the keys for the new provider below."),
       dup && dup.fresh && h("p", { class: "muted sub" }, "Found on this computer. Local servers need no key, so leave the keys box empty."),
@@ -431,7 +479,6 @@ pages.providers = async () => {
 pages.combos = async () => {
   const [status, cfg] = await Promise.all([api("combos"), api("config")]);
   const stByName = Object.fromEntries(status.map((c) => [c.name, c]));
-  const srcByName = Object.fromEntries(cfg.combos.map((c) => [c.name, c.source]));
   const editor = h("div");
 
   const draftFrom = (c, copy) => ({ name: c ? (copy ? c.name + "-copy" : c.name) : "", editing: !!c && !copy, strategy: c ? c.strategy : "priority", targets: c ? c.targets.map((t) => ({ provider: t.provider, model: t.model, weight: t.weight || 0, tags: t.tags || "", reasoning_effort: t.reasoning_effort || "" })) : [{ provider: cfg.providers.length ? cfg.providers[0].name : "", model: "" }] });
@@ -476,14 +523,15 @@ pages.combos = async () => {
       });
       ps.addEventListener("change", () => { t.provider = ps.value; t.result = null; showResult(); known = null; showNote(); learn(); });
       model.addEventListener("input", () => { t.model = model.value; t.result = null; showResult(); showNote(); });
-      const testBtn = h("button", { class: "btn", type: "button", onclick: async () => {
+      const testBtn = h("button", { class: "btn small", type: "button", onclick: async (ev) => {
         if (!t.provider || !t.model.trim()) { t.result = { ok: false, ms: 0, error: "choose a provider and model first" }; showResult(); return; }
-        testBtn.disabled = true; testBtn.textContent = "Testing...";
+        const b = ev.currentTarget;
+        b.disabled = true; b.textContent = "Testing...";
         try {
           const r = await api("test", { method: "POST", body: { model: t.provider + "/" + t.model.trim(), prompt: "Reply with the single word OK." } });
           t.result = { ok: r.ok, ms: r.latency_ms, error: r.error || "" };
         } catch (ex) { t.result = { ok: false, ms: 0, error: ex.message }; }
-        testBtn.disabled = false; testBtn.textContent = "Test";
+        b.disabled = false; b.textContent = "Test";
         showResult();
       } }, "Test");
       showResult(); showNote(); learn();
@@ -496,20 +544,20 @@ pages.combos = async () => {
       // Reasoning effort is passed to models that support it (for example
       // OpenAI's reasoning models). Empty means the provider default applies.
       const effort = h("select", { class: "effort", "aria-label": "Reasoning effort for target " + (i + 1) },
-        h("option", { value: "" }, "off (provider default)"),
-        h("option", { value: "low" }, "low"),
-        h("option", { value: "medium" }, "medium"),
-        h("option", { value: "high" }, "high"));
+        h("option", { value: "" }, "effort: default"),
+        h("option", { value: "low" }, "effort: low"),
+        h("option", { value: "medium" }, "effort: medium"),
+        h("option", { value: "high" }, "effort: high"));
       effort.value = t.reasoning_effort || "";
       effort.addEventListener("change", () => { t.reasoning_effort = effort.value; });
       return h("div", { class: "target-edit" },
         h("div", { class: "trow" + (weight ? " weighted" : "") }, h("span", { class: "n" }, i + 1), ps, model, weight, effort, testBtn,
-          h("button", { class: "btn", type: "button", "aria-label": "Move target " + (i + 1) + " up", onclick: () => move(i, -1) }, "↑"),
-          h("button", { class: "btn", type: "button", "aria-label": "Move target " + (i + 1) + " down", onclick: () => move(i, 1) }, "↓"),
-          h("button", { class: "btn danger", type: "button", "aria-label": "Remove target " + (i + 1), onclick: () => { d.targets.splice(i, 1); drawEditor(); } }, "×")),
+          h("button", { class: "btn small", type: "button", "aria-label": "Move target " + (i + 1) + " up", onclick: () => move(i, -1) }, "↑"),
+          h("button", { class: "btn small", type: "button", "aria-label": "Move target " + (i + 1) + " down", onclick: () => move(i, 1) }, "↓"),
+          h("button", { class: "btn danger small", type: "button", "aria-label": "Remove target " + (i + 1), onclick: () => { d.targets.splice(i, 1); drawEditor(); } }, "×")),
         h("div", { class: "tnote tagsline" }, tags), dl, note, result);
     });
-    editor.replaceChildren(h("form", { class: "card", id: "cform", onsubmit: async (e) => {
+    editor.replaceChildren(h("form", { class: "card pad", id: "cform", onsubmit: async (e) => {
       e.preventDefault();
       try {
         await api("combos/" + encodeURIComponent(d.name.trim()), { method: "PUT", body: { strategy: d.strategy, targets: d.targets.map((t) => ({ provider: t.provider, model: t.model.trim(), weight: d.strategy === "weighted" ? (t.weight || 1) : 0, tags: (t.tags || "").trim(), reasoning_effort: (t.reasoning_effort || "").trim() })) } });
@@ -535,29 +583,29 @@ pages.combos = async () => {
   const cards = cfg.combos.map((c) => {
     const live = stByName[c.name] || { targets: [] };
     const isUI = c.source === "ui";
-    return h("div", { class: "card" },
-      h("div", { class: "route-head" }, h("h2", {}, c.name), h("span", { class: "muted sub" }, stratText(c.strategy)), sourcePill(c.source)),
+    return h("div", { class: "card pad" },
+      h("div", { class: "route-head" }, h("h2", { class: "combo-name" }, c.name), h("span", { class: "sub" }, stratText(c.strategy)), sourcePill(c.source)),
       track(live.targets),
       h("div", { class: "row actions" },
-        h("button", { class: "btn", onclick: async (ev) => {
-          const btn = ev.currentTarget; btn.disabled = true;
+        h("button", { class: "btn small", onclick: (ev) => busyBtn(ev.currentTarget, "Testing...", async () => {
           try {
             const r = await api("test", { method: "POST", body: { model: c.name, prompt: "Reply with the single word OK." } });
-            testOut.replaceChildren(h("div", { class: "card" }, h("div", { class: "row" }, h("strong", {}, c.name), pill(r.ok ? "works" : "failed", r.ok ? "ok" : "bad"), r.target && h("span", { class: "mono" }, r.target), h("span", { class: "muted" }, r.latency_ms + " ms")), r.error && h("p", { class: "error" }, r.error)));
-          } catch (ex) { toast(ex.message); }
-          btn.disabled = false;
-        } }, "Test"),
-        isUI && h("button", { class: "btn", onclick: () => { comboDraft = draftFrom(c); focusAfter = "cform"; route(); } }, "Edit"),
-        h("button", { class: "btn", title: "Copy this combo into a new UI-managed combo", onclick: () => { comboDraft = Object.assign(draftFrom(c, true), { copyOf: c.name }); focusAfter = "cform"; route(); } }, "Duplicate"),
-        isUI && h("button", { class: "btn danger", onclick: async () => {
+            testOut.replaceChildren(card(c.name,
+              h("div", { class: "row" }, pill(r.ok ? "works" : "failed", r.ok ? "ok" : "bad"), r.target && h("span", { class: "mono" }, r.target), h("span", { class: "muted" }, r.latency_ms + " ms")),
+              r.error && h("p", { class: "error" }, r.error)));
+          } catch (ex) { toast(ex.message, "err"); }
+        }) }, "Test"),
+        isUI && h("button", { class: "btn small", onclick: () => { comboDraft = draftFrom(c); focusAfter = "cform"; route(); } }, "Edit"),
+        h("button", { class: "btn small", title: "Copy this combo into a new UI-managed combo", onclick: () => { comboDraft = Object.assign(draftFrom(c, true), { copyOf: c.name }); focusAfter = "cform"; route(); } }, "Duplicate"),
+        isUI && h("button", { class: "btn danger small", onclick: async () => {
           if (!confirm("Delete combo " + c.name + "?")) return;
-          try { await api("combos/" + encodeURIComponent(c.name), { method: "DELETE" }); toast("Combo deleted"); route(); } catch (ex) { toast(ex.message); }
+          try { await api("combos/" + encodeURIComponent(c.name), { method: "DELETE" }); toast("Combo deleted"); route(); } catch (ex) { toast(ex.message, "err"); }
         } }, "Delete"),
         !isUI && h("span", { class: "muted sub" }, "defined in config.json, duplicate it to edit in the UI")));
   });
   return h("div", { class: "stack" },
     head("Combos", "Targets are listed in the order they would be tried right now. Changes apply immediately."),
-    testOut, cards.length ? cards : h("div", { class: "card empty" }, "No combos yet. Create one below."), editor, aliases);
+    testOut, cards.length ? cards : card(null, emptyState("No combos yet.", "Create your first combo below — clients use its name as the model.")), editor, aliases);
 };
 
 // aliasesCard edits model-name aliases from the UI. Config.json aliases show
@@ -570,7 +618,7 @@ async function aliasesCard() {
   const sources = data.sources || {};
   const uiSet = () => Object.fromEntries(Object.entries(aliases).filter(([p]) => sources[p] === "ui"));
   const save = async (next) => {
-    try { await api("aliases", { method: "POST", body: { aliases: next } }); toast("Alias saved"); route(); } catch (err) { toast(err.message); }
+    try { await api("aliases", { method: "POST", body: { aliases: next } }); toast("Alias saved"); route(); } catch (err) { toast(err.message, "err"); }
   };
   const pat = h("input", { placeholder: "claude-opus-*", "aria-label": "Model name pattern" });
   const tgt = h("input", { placeholder: "smart", "aria-label": "Target combo" });
@@ -582,21 +630,20 @@ async function aliasesCard() {
   };
   const rows = Object.keys(aliases).sort((a, b) => (sources[a] === "ui" ? 0 : 1) - (sources[b] === "ui" ? 0 : 1) || a.localeCompare(b))
     .map((p) => ({ pattern: p, target: aliases[p], source: sources[p] }));
-  return h("div", { class: "card" }, h("h2", {}, "Aliases"),
+  return card("Aliases",
     h("p", { class: "muted sub" }, "Map a model name a client insists on to a combo. * matches any run of characters. Exact names win, then the longest pattern."),
     table([
       { label: "Client asks for", render: (r) => h("code", {}, r.pattern) },
       { label: "Served as", render: (r) => h("span", { class: "mono" }, r.target) },
       { label: "Source", render: (r) => r.source === "ui" ? "UI" : "config.json" },
-      { label: "", render: (r) => r.source === "ui" && h("button", { class: "btn danger", type: "button", "aria-label": "Remove alias " + r.pattern, onclick: () => {
+      { label: "", render: (r) => r.source === "ui" && h("button", { class: "btn danger small", type: "button", "aria-label": "Remove alias " + r.pattern, onclick: () => {
         const next = uiSet(); delete next[r.pattern]; save(next);
       } }, "×") },
     ], rows, "No aliases.", { label: "Aliases" }),
-    h("form", { class: "row alias-add", onsubmit: add }, pat, tgt, h("button", { class: "btn primary", type: "submit" }, "Add alias")));
+    h("form", { class: "row alias-add", onsubmit: add }, pat, tgt, h("button", { class: "btn primary small", type: "submit" }, "Add alias")));
 }
 
 pages.keys = async () => {
-  const keys = await api("keys");
   const combos = await api("combos");
   const reveal = h("div");
   const name = h("input", { id: "kname", placeholder: "hermes", maxlength: "60" });
@@ -605,13 +652,13 @@ pages.keys = async () => {
     e.preventDefault();
     try {
       const r = await api("keys", { method: "POST", body: { name: name.value, allowed_combos: sel.value ? [sel.value] : [] } });
-      reveal.replaceChildren(h("div", { class: "card reveal" }, h("strong", {}, "Copy this key now. It is shown only once."),
+      reveal.replaceChildren(h("div", { class: "card pad reveal" }, h("strong", {}, "Copy this key now. It is shown only once."),
         h("pre", { class: "snippet" }, r.key),
         h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: () => copy(r.key) }, "Copy key"))));
       name.value = "";
       toast("Key created");
       renderList();
-    } catch (err) { toast(err.message); }
+    } catch (err) { toast(err.message, "err"); }
   };
   const listBox = h("div");
   const renderList = async () => {
@@ -624,18 +671,18 @@ pages.keys = async () => {
       { label: "Last used", render: (k) => k.last_used ? ago(k.last_used) : "never" },
       { label: "Requests 24h", num: 1, render: (k) => fmt(k.requests_24h) },
       { label: "Status", render: (k) => k.revoked ? pill("revoked", "off") : pill("active", "ok") },
-      { label: "", render: (k) => !k.revoked && h("button", { class: "btn danger", onclick: async () => {
+      { label: "", render: (k) => !k.revoked && h("button", { class: "btn danger small", onclick: async () => {
         if (!confirm("Revoke key " + k.name + "? Clients using it will stop working.")) return;
-        try { await api("keys/" + encodeURIComponent(k.id) + "/revoke", { method: "POST" }); toast("Key revoked"); renderList(); } catch (err) { toast(err.message); }
+        try { await api("keys/" + encodeURIComponent(k.id) + "/revoke", { method: "POST" }); toast("Key revoked"); renderList(); } catch (err) { toast(err.message, "err"); }
       } }, "Revoke") },
     ], ks, "No client keys yet. Create one above.", { label: "Client keys" }));
   };
   renderList();
   return h("div", { class: "stack" }, head("Client keys", "Clients such as Hermes or Claude Code use these to call the router. Only hashes are stored."),
-    h("form", { class: "card", onsubmit: create }, h("h2", {}, "New key"),
+    h("form", { class: "card pad", onsubmit: create }, h("h2", {}, "New key"),
       h("label", { for: "kname" }, "Name"), name, h("label", { for: "kcombo" }, "Allowed combos"), sel,
       h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, "Create key"))),
-    reveal, h("div", { class: "card" }, listBox));
+    reveal, h("div", { class: "card pad" }, listBox));
 };
 
 const rf = { cls: "", model: "", key: "" }; // request filters survive navigation
@@ -696,7 +743,7 @@ pages.requests = async () => {
 
   await load();
   const view = h("div", { class: "stack" }, head("Requests", "Newest first. Click Details to see which targets were tried. Only metadata is logged, never prompts or keys."),
-    h("div", { class: "card" },
+    h("div", { class: "card pad" },
       h("div", { class: "filters" },
         h("div", {}, h("label", { for: "rf-cls" }, "Result"), cls),
         h("div", {}, h("label", { for: "rf-key" }, "Client key"), key),
@@ -712,23 +759,23 @@ pages.playground = async () => {
   const prompt = h("textarea", { id: "pprompt" });
   prompt.value = "Reply with one short sentence confirming you can hear me.";
   const out = h("div");
-  const btn = h("button", { class: "btn primary", type: "submit" }, "Send");
   const send = async (e) => {
     e.preventDefault();
-    btn.disabled = true; btn.textContent = "Sending...";
-    out.replaceChildren();
-    try {
-      const r = await api("test", { method: "POST", body: { model: sel.value, prompt: prompt.value } });
-      out.replaceChildren(h("div", { class: "card" },
-        h("div", { class: "row" }, pill(r.ok ? "success" : "failed", r.ok ? "ok" : "bad"), r.target && h("span", { class: "mono" }, r.target), h("span", { class: "muted" }, r.latency_ms + " ms")),
-        r.text && h("pre", { class: "snippet" }, r.text),
-        r.error && h("p", { class: "error" }, r.error)));
-    } catch (err) { out.replaceChildren(h("p", { class: "error" }, err.message)); }
-    btn.disabled = false; btn.textContent = "Send";
+    const btn = e.currentTarget.querySelector("button[type=submit]");
+    await busyBtn(btn, "Sending...", async () => {
+      out.replaceChildren();
+      try {
+        const r = await api("test", { method: "POST", body: { model: sel.value, prompt: prompt.value } });
+        out.replaceChildren(card("Response",
+          h("div", { class: "row" }, pill(r.ok ? "success" : "failed", r.ok ? "ok" : "bad"), r.target && h("span", { class: "mono" }, r.target), h("span", { class: "muted" }, r.latency_ms + " ms")),
+          r.text && h("pre", { class: "snippet" }, r.text),
+          r.error && h("p", { class: "error" }, r.error)));
+      } catch (err) { out.replaceChildren(h("p", { class: "error" }, err.message)); }
+    });
   };
   return h("div", { class: "stack" }, head("Playground", "Sends one prompt through the router. No client key needed."),
-    h("form", { class: "card", onsubmit: send }, h("label", { for: "pmodel" }, "Combo"), sel, h("label", { for: "pprompt" }, "Prompt"), prompt,
-      h("div", { class: "row" }, btn)), out);
+    h("form", { class: "card pad", onsubmit: send }, h("label", { for: "pmodel" }, "Combo"), sel, h("label", { for: "pprompt" }, "Prompt"), prompt,
+      h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, "Send"))), out);
 };
 
 pages.connect = async () => {
@@ -736,20 +783,18 @@ pages.connect = async () => {
   const base = location.origin;
   const model = combos.length ? combos[0].name : "hermes";
   const snip = (title, text) => h("div", {}, h("div", { class: "snip-head" }, h("strong", {}, title),
-    h("button", { class: "btn", type: "button", onclick: () => copy(text) }, "Copy")), h("pre", { class: "snippet" }, text));
+    h("button", { class: "btn small", type: "button", onclick: () => copy(text) }, "Copy")), h("pre", { class: "snippet" }, text));
   // setupCard is a one-command setup for a client: env vars to export, plus an
   // `archway launch` one-liner where Archway knows how to drive that client.
-  const setupCard = (title, intro, env, launch) => {
-    const head = h("div", { class: "row" },
+  const setupCard = (title, intro, env, launch) => h("div", { class: "card pad" },
+    h("div", { class: "row between" },
       h("strong", {}, title),
-      launch && h("button", { class: "btn", type: "button", onclick: () => copy(launch) }, "Copy launch command"),
-      h("button", { class: "btn", type: "button", onclick: () => copy(env) }, "Copy env vars"));
-    return h("div", { class: "card" },
-      head,
-      intro && h("p", { class: "muted sub" }, intro),
-      h("pre", { class: "snippet" }, env),
-      launch && h("div", { class: "muted sub" }, "Or run: " + launch));
-  };
+      h("div", { class: "row" },
+        launch && h("button", { class: "btn small", type: "button", onclick: () => copy(launch) }, "Copy launch command"),
+        h("button", { class: "btn small", type: "button", onclick: () => copy(env) }, "Copy env vars"))),
+    intro && h("p", { class: "muted sub" }, intro),
+    h("pre", { class: "snippet" }, env),
+    launch && h("div", { class: "muted sub launch-note" }, "Or run: " + launch));
   return h("div", { class: "stack" }, head("Connect a client", "Create a client key first (Client keys page), then use it below."),
     setupCard("Claude Code (Anthropic API)",
       "Point the Claude Code CLI at Archway. Model names are combo names, for example " + model + ".",
@@ -779,7 +824,7 @@ pages.freetiers = async () => {
   const rows = ft.map((f) => ({ f, live: byHost[f.host] }));
   return h("div", { class: "stack" },
     head("Free tiers", "What each provider documents for its free tier, next to what you have used today. Numbers change without notice: check the source link before relying on them."),
-    h("div", { class: "card" }, table([
+    h("div", { class: "card pad" }, table([
       { label: "Provider", render: ({ f, live }) => h("div", {},
         h("strong", {}, f.label), h("div", { class: "muted mono" }, f.host),
         live && h("div", { class: "muted sub" }, "configured as \"" + live.name + "\"")) },
@@ -822,6 +867,7 @@ async function route(auto) {
   document.title = page.charAt(0).toUpperCase() + page.slice(1) + " | Archway";
   const cur = main.firstElementChild;
   const same = cur && cur.dataset.page === page;
+  progress.start(); progress.step();
   try {
     if (auto && same && cur.refresh) { await cur.refresh(); return; }
     const view = await pages[page]();
@@ -829,6 +875,7 @@ async function route(auto) {
     view.dataset.page = page;
     if (auto && same && cur.outerHTML === view.outerHTML) return; // nothing changed, no flicker
     const y = window.scrollY;
+    if (!auto && !same) view.classList.add("page-enter");
     main.replaceChildren(view);
     if (auto) window.scrollTo(0, y);
     if (focusAfter) {
@@ -837,7 +884,9 @@ async function route(auto) {
     }
   } catch (err) {
     if (auto || err.message === "unauthorized") return;
-    main.replaceChildren(h("div", { class: "card" }, h("p", { class: "error" }, "Could not load: " + err.message)));
+    main.replaceChildren(h("div", { class: "card pad" }, h("p", { class: "error" }, "Could not load: " + err.message)));
+  } finally {
+    progress.done();
   }
 }
 
@@ -852,13 +901,16 @@ function start() {
 
 $("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
+  const btn = e.currentTarget.querySelector("button[type=submit]");
   token = $("token").value.trim();
-  try {
-    await api("providers");
-    try { sessionStorage.setItem("archway_token", token); } catch (err) { /* ignore */ }
-    $("token").value = "";
-    start();
-  } catch (err) { if (err.message !== "unauthorized") $("login-error").textContent = err.message; }
+  await busyBtn(btn, "Signing in...", async () => {
+    try {
+      await api("providers");
+      try { sessionStorage.setItem("archway_token", token); } catch (err) { /* ignore */ }
+      $("token").value = "";
+      start();
+    } catch (err) { if (err.message !== "unauthorized") $("login-error").textContent = err.message; }
+  });
 });
 $("logout").addEventListener("click", () => {
   try { sessionStorage.removeItem("archway_token"); } catch (e) { /* ignore */ }
