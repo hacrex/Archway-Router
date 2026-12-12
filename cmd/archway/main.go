@@ -212,6 +212,25 @@ func serve(args []string) error {
 		defer cancel()
 		hs.Shutdown(sctx)
 	}()
+
+	// Body-log retention: prune bodies older than MaxDays once an hour.
+	if bs != nil && cfg.BodyLogs.MaxDays > 0 {
+		go func() {
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					if err := bs.Retain(cfg.BodyLogs.MaxDays); err != nil {
+						log.Warn("body-log retention failed", "err", err)
+					}
+				}
+			}
+		}()
+	}
+
 	log.Info("archway listening", "addr", cfg.Listen, "providers", len(cfg.Providers), "combos", len(cfg.Combos))
 	if err := hs.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
