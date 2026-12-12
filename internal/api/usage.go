@@ -17,11 +17,45 @@ type usageTap struct {
 	in, out int64
 }
 
+type usageFields struct {
+	Prompt     int64 `json:"prompt_tokens"`
+	Completion int64 `json:"completion_tokens"`
+	Input      int64 `json:"input_tokens"`
+	Output     int64 `json:"output_tokens"`
+}
+
+// usageObj covers both the chat completions usage shape (prompt_tokens and
+// completion_tokens) and the Responses API shape (input_tokens and
+// output_tokens, nested under "response" in stream events).
 type usageObj struct {
-	Usage *struct {
-		Prompt     int64 `json:"prompt_tokens"`
-		Completion int64 `json:"completion_tokens"`
-	} `json:"usage"`
+	Usage    *usageFields `json:"usage"`
+	Response *struct {
+		Usage *usageFields `json:"usage"`
+	} `json:"response"`
+	// Anthropic streams nest usage under "message" (message_start) and
+	// "delta" (message_delta).
+	Message *struct {
+		Usage *usageFields `json:"usage"`
+	} `json:"message"`
+	Delta *struct {
+		Usage *usageFields `json:"usage"`
+	} `json:"delta"`
+}
+
+func (o *usageObj) fields() *usageFields {
+	if o.Usage != nil {
+		return o.Usage
+	}
+	if o.Response != nil && o.Response.Usage != nil {
+		return o.Response.Usage
+	}
+	if o.Message != nil && o.Message.Usage != nil {
+		return o.Message.Usage
+	}
+	if o.Delta != nil && o.Delta.Usage != nil {
+		return o.Delta.Usage
+	}
+	return nil
 }
 
 func (u *usageTap) Write(p []byte) (int, error) {
@@ -56,10 +90,27 @@ func (u *usageTap) handleLine() {
 	u.set(bytes.TrimSpace(u.line[5:]))
 }
 
+// set keeps the largest counts seen. Token counts only grow within one
+// response, and Anthropic splits them across message_start (input) and
+// message_delta (output), so overwriting would lose the input count.
 func (u *usageTap) set(b []byte) {
 	var o usageObj
-	if json.Unmarshal(b, &o) == nil && o.Usage != nil {
-		u.in, u.out = o.Usage.Prompt, o.Usage.Completion
+	if json.Unmarshal(b, &o) != nil {
+		return
+	}
+	f := o.fields()
+	if f == nil {
+		return
+	}
+	in, out := f.Prompt, f.Completion
+	if in == 0 && out == 0 { // Responses API field names
+		in, out = f.Input, f.Output
+	}
+	if in > u.in {
+		u.in = in
+	}
+	if out > u.out {
+		u.out = out
 	}
 }
 

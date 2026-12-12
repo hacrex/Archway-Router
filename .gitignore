@@ -1,0 +1,30 @@
+# Build output
+/archway
+/archway.exe
+/archway.old
+/archway.new
+/dist/
+*.test
+*.out
+coverage.*
+
+# Local runtime state. These contain client keys, provider keys, the request
+# log and UI-managed config. Never commit them.
+/data/
+/config.json
+/archway.env
+*.env
+*.key
+launch.key
+
+# Go caches, if GOCACHE/GOMODCACHE/GOTMPDIR are pointed inside the repo
+/.gocache/
+/.gomodcache/
+/.gotmp/
+
+# Editors and OS noise
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -162,6 +162,63 @@ function budgetText(b) {
   return parts.join(", ");
 }
 
+// budgetEditor is a compact form under the overview stats. Global caps are
+// inputs; per-key and per-combo caps are listed with their own inputs and a
+// remove button. Every change saves at once.
+async function budgetEditor(cur) {
+  try { await api("config"); } catch (err) { return null; } // editing off without a manager
+  const b = Object.assign({ daily_usd: 0, monthly_usd: 0, warning_pct: 80, keys: {}, combos: {} }, cur || {});
+  b.keys = b.keys || {}; b.combos = b.combos || {};
+  const save = async () => {
+    try {
+      await api("budget", { method: "PUT", body: { budget: {
+        daily_usd: parseFloat(daily.value) || 0, monthly_usd: parseFloat(monthly.value) || 0,
+        warning_pct: parseFloat(warn.value) || 80, keys: b.keys, combos: b.combos } } });
+      toast("Budget saved");
+    } catch (err) { toast(err.message); }
+  };
+  const daily = h("input", { id: "bdaily", type: "number", min: "0", step: "0.5", placeholder: "0", value: b.daily_usd || "" });
+  const monthly = h("input", { id: "bmonthly", type: "number", min: "0", step: "0.5", placeholder: "0", value: b.monthly_usd || "" });
+  const warn = h("input", { id: "bwarn", type: "number", min: "0", max: "100", placeholder: "80", value: b.warning_pct || "" });
+  daily.addEventListener("change", save);
+  monthly.addEventListener("change", save);
+  warn.addEventListener("change", save);
+  const capInput = (cap) => {
+    const d = h("input", { type: "number", min: "0", step: "0.5", placeholder: "day", value: cap && cap.daily_usd || "", "aria-label": "Daily cap" });
+    const m = h("input", { type: "number", min: "0", step: "0.5", placeholder: "month", value: cap && cap.monthly_usd || "", "aria-label": "Monthly cap" });
+    d.addEventListener("change", () => { cap.daily_usd = parseFloat(d.value) || 0; save(); });
+    m.addEventListener("change", () => { cap.monthly_usd = parseFloat(m.value) || 0; save(); });
+    return h("span", { class: "row caps" }, d, m);
+  };
+  const capRow = (kind, name, cap) => h("div", { class: "row cap-row" },
+    h("span", { class: "mono" }, name), h("span", { class: "muted sub" }, kind === "key" ? "client key" : "combo"),
+    capInput(cap),
+    h("button", { class: "btn danger", type: "button", "aria-label": "Remove cap for " + name, onclick: async () => {
+      if (kind === "key") delete b.keys[name]; else delete b.combos[name];
+      await save(); route();
+    } }, "×"));
+  let keysList = [], combosList = [];
+  try { keysList = await api("keys"); } catch (err) {}
+  try { combosList = await api("combos"); } catch (err) {}
+  const newKey = h("select", {}, h("option", { value: "" }, "Add a key cap..."),
+    keysList.filter((k) => !k.revoked && !b.keys[k.id]).map((k) => h("option", { value: k.id }, k.name || k.id)));
+  const newCombo = h("select", {}, h("option", { value: "" }, "Add a combo cap..."),
+    combosList.filter((c) => !b.combos[c.name]).map((c) => h("option", { value: c.name }, c.name)));
+  newKey.addEventListener("change", async () => { if (!newKey.value) return; b.keys[newKey.value] = { daily_usd: 0, monthly_usd: 0 }; await save(); route(); });
+  newCombo.addEventListener("change", async () => { if (!newCombo.value) return; b.combos[newCombo.value] = { daily_usd: 0, monthly_usd: 0 }; await save(); route(); });
+  const keyCaps = Object.keys(b.keys).sort().map((id) => capRow("key", id, b.keys[id]));
+  const comboCaps = Object.keys(b.combos).sort().map((n) => capRow("combo", n, b.combos[n]));
+  return h("details", { class: "card" }, h("summary", {}, "Budget caps"),
+    h("div", { class: "grid four" },
+      h("div", {}, h("label", { for: "bdaily" }, "Global daily USD"), daily),
+      h("div", {}, h("label", { for: "bmonthly" }, "Global monthly USD"), monthly),
+      h("div", {}, h("label", { for: "bwarn" }, "Warning at (% of cap)"), warn)),
+    h("p", { class: "muted sub" }, "0 means no cap. When a cap is reached, paid targets are skipped and a free target serves if one exists; otherwise the request is refused with 402."),
+    (keyCaps.length || comboCaps.length) && h("div", { class: "cap-list" }, keyCaps, comboCaps),
+    h("div", { class: "row" }, keysList.length && newKey, combosList.length && newCombo),
+    h("p", { class: "muted sub" }, "Key caps are saved under the key id, shown on the Client keys page. Spend comes from the request log and the pricing table, so unpriced targets never count."));
+}
+
 pages.overview = async () => {
   const [o, combos] = await Promise.all([api("overview"), api("combos")]);
   const t = o.total, s = o.setup;
@@ -183,7 +240,9 @@ pages.overview = async () => {
       stat("Tokens", fmt(t.TokensIn + t.TokensOut), fmt(t.TokensIn) + " in, " + fmt(t.TokensOut) + " out"),
       stat("Cost", money(t.CostUSD), budgetText(o.budget) || "from your pricing table")),
     o.budget && (o.budget.daily_usd > 0 && o.budget.spent_day >= o.budget.daily_usd || o.budget.monthly_usd > 0 && o.budget.spent_month >= o.budget.monthly_usd) &&
-      h("p", { class: "notice", role: "alert" }, "Budget limit reached. Archway refuses new requests until it resets (00:00 UTC for the daily cap, the 1st of the month for the monthly cap)."),
+      h("p", { class: "notice", role: "alert" }, "Budget limit reached. Requests fall back to free targets where one exists; otherwise they are refused until it resets (00:00 UTC for the daily cap, the 1st of the month for the monthly cap)."),
+    o.budget && o.budget.warning && h("p", { class: "notice warn", role: "status" }, "Budget warning: " + o.budget.warning),
+    await budgetEditor(o.budget),
     !allDone && h("div", { class: "card" }, h("h2", {}, "Get started"),
       h("ul", { class: "checklist" }, steps.map(([done, title, hint, link]) =>
         h("li", { class: done ? "done" : "" }, h("span", { class: "tick" }, done ? "✓" : ""),
@@ -259,6 +318,8 @@ const STRATS = [
   ["weighted", "weighted: share by weight", "shares traffic by weight"],
   ["cost-optimized", "cost-optimized: cheapest first", "cheapest first (free targets lead)"],
   ["headroom", "headroom: most requests left first", "most requests left first"],
+  ["fast", "fast: best recent latency first", "best recent latency first"],
+  ["coding", "coding: coding models first", "coding models first"],
 ];
 const stratText = (name) => (STRATS.find((x) => x[0] === name) || STRATS[0])[2];
 
@@ -373,7 +434,7 @@ pages.combos = async () => {
   const srcByName = Object.fromEntries(cfg.combos.map((c) => [c.name, c.source]));
   const editor = h("div");
 
-  const draftFrom = (c, copy) => ({ name: c ? (copy ? c.name + "-copy" : c.name) : "", editing: !!c && !copy, strategy: c ? c.strategy : "priority", targets: c ? c.targets.map((t) => ({ provider: t.provider, model: t.model, weight: t.weight || 0 })) : [{ provider: cfg.providers.length ? cfg.providers[0].name : "", model: "" }] });
+  const draftFrom = (c, copy) => ({ name: c ? (copy ? c.name + "-copy" : c.name) : "", editing: !!c && !copy, strategy: c ? c.strategy : "priority", targets: c ? c.targets.map((t) => ({ provider: t.provider, model: t.model, weight: t.weight || 0, tags: t.tags || "" })) : [{ provider: cfg.providers.length ? cfg.providers[0].name : "", model: "" }] });
   if (!comboDraft) comboDraft = draftFrom(null);
 
   const drawEditor = () => {
@@ -428,17 +489,21 @@ pages.combos = async () => {
       showResult(); showNote(); learn();
       const weight = d.strategy === "weighted" ? h("input", { type: "number", min: "1", class: "weight", "aria-label": "Weight for target " + (i + 1), title: "Share of traffic, relative to the other targets", value: t.weight || 1 }) : null;
       if (weight) weight.addEventListener("input", () => { t.weight = Math.max(1, parseInt(weight.value, 10) || 1); });
+      // Tags drive the "coding" strategy and the auto/coding combo. Without this
+      // input they could only be set in config.json, so UI combos lost them.
+      const tags = h("input", { class: "tags", "aria-label": "Tags for target " + (i + 1), placeholder: "tags, for example: coding", value: t.tags || "", autocomplete: "off", spellcheck: "false" });
+      tags.addEventListener("input", () => { t.tags = tags.value; });
       return h("div", { class: "target-edit" },
         h("div", { class: "trow" + (weight ? " weighted" : "") }, h("span", { class: "n" }, i + 1), ps, model, weight, testBtn,
           h("button", { class: "btn", type: "button", "aria-label": "Move target " + (i + 1) + " up", onclick: () => move(i, -1) }, "↑"),
           h("button", { class: "btn", type: "button", "aria-label": "Move target " + (i + 1) + " down", onclick: () => move(i, 1) }, "↓"),
           h("button", { class: "btn danger", type: "button", "aria-label": "Remove target " + (i + 1), onclick: () => { d.targets.splice(i, 1); drawEditor(); } }, "×")),
-        dl, note, result);
+        h("div", { class: "tnote tagsline" }, tags), dl, note, result);
     });
     editor.replaceChildren(h("form", { class: "card", id: "cform", onsubmit: async (e) => {
       e.preventDefault();
       try {
-        await api("combos/" + encodeURIComponent(d.name.trim()), { method: "PUT", body: { strategy: d.strategy, targets: d.targets.map((t) => ({ provider: t.provider, model: t.model.trim(), weight: d.strategy === "weighted" ? (t.weight || 1) : 0 })) } });
+        await api("combos/" + encodeURIComponent(d.name.trim()), { method: "PUT", body: { strategy: d.strategy, targets: d.targets.map((t) => ({ provider: t.provider, model: t.model.trim(), weight: d.strategy === "weighted" ? (t.weight || 1) : 0, tags: (t.tags || "").trim() })) } });
         toast("Combo saved"); comboDraft = null; route();
       } catch (ex) { err.textContent = ex.message; }
     } },
@@ -457,6 +522,7 @@ pages.combos = async () => {
   drawEditor();
 
   const testOut = h("div");
+  const aliases = await aliasesCard();
   const cards = cfg.combos.map((c) => {
     const live = stByName[c.name] || { targets: [] };
     const isUI = c.source === "ui";
@@ -482,8 +548,43 @@ pages.combos = async () => {
   });
   return h("div", { class: "stack" },
     head("Combos", "Targets are listed in the order they would be tried right now. Changes apply immediately."),
-    testOut, cards.length ? cards : h("div", { class: "card empty" }, "No combos yet. Create one below."), editor);
+    testOut, cards.length ? cards : h("div", { class: "card empty" }, "No combos yet. Create one below."), editor, aliases);
 };
+
+// aliasesCard edits model-name aliases from the UI. Config.json aliases show
+// as read-only entries; UI ones can be removed. Saving sends the UI-owned set
+// only, so config.json entries keep their source.
+async function aliasesCard() {
+  let data;
+  try { data = await api("aliases"); } catch (err) { return null; }
+  const aliases = data.aliases || {};
+  const sources = data.sources || {};
+  const uiSet = () => Object.fromEntries(Object.entries(aliases).filter(([p]) => sources[p] === "ui"));
+  const save = async (next) => {
+    try { await api("aliases", { method: "POST", body: { aliases: next } }); toast("Alias saved"); route(); } catch (err) { toast(err.message); }
+  };
+  const pat = h("input", { placeholder: "claude-opus-*", "aria-label": "Model name pattern" });
+  const tgt = h("input", { placeholder: "smart", "aria-label": "Target combo" });
+  const add = async (e) => {
+    e.preventDefault();
+    if (!pat.value.trim() || !tgt.value.trim()) return;
+    const next = uiSet(); next[pat.value.trim()] = tgt.value.trim();
+    await save(next);
+  };
+  const rows = Object.keys(aliases).sort((a, b) => (sources[a] === "ui" ? 0 : 1) - (sources[b] === "ui" ? 0 : 1) || a.localeCompare(b))
+    .map((p) => ({ pattern: p, target: aliases[p], source: sources[p] }));
+  return h("div", { class: "card" }, h("h2", {}, "Aliases"),
+    h("p", { class: "muted sub" }, "Map a model name a client insists on to a combo. * matches any run of characters. Exact names win, then the longest pattern."),
+    table([
+      { label: "Client asks for", render: (r) => h("code", {}, r.pattern) },
+      { label: "Served as", render: (r) => h("span", { class: "mono" }, r.target) },
+      { label: "Source", render: (r) => r.source === "ui" ? "UI" : "config.json" },
+      { label: "", render: (r) => r.source === "ui" && h("button", { class: "btn danger", type: "button", "aria-label": "Remove alias " + r.pattern, onclick: () => {
+        const next = uiSet(); delete next[r.pattern]; save(next);
+      } }, "×") },
+    ], rows, "No aliases.", { label: "Aliases" }),
+    h("form", { class: "row alias-add", onsubmit: add }, pat, tgt, h("button", { class: "btn primary", type: "submit" }, "Add alias")));
+}
 
 pages.keys = async () => {
   const keys = await api("keys");
@@ -627,18 +728,69 @@ pages.connect = async () => {
   const model = combos.length ? combos[0].name : "hermes";
   const snip = (title, text) => h("div", {}, h("div", { class: "snip-head" }, h("strong", {}, title),
     h("button", { class: "btn", type: "button", onclick: () => copy(text) }, "Copy")), h("pre", { class: "snippet" }, text));
+  // setupCard is a one-command setup for a client: env vars to export, plus an
+  // `archway launch` one-liner where Archway knows how to drive that client.
+  const setupCard = (title, intro, env, launch) => {
+    const head = h("div", { class: "row" },
+      h("strong", {}, title),
+      launch && h("button", { class: "btn", type: "button", onclick: () => copy(launch) }, "Copy launch command"),
+      h("button", { class: "btn", type: "button", onclick: () => copy(env) }, "Copy env vars"));
+    return h("div", { class: "card" },
+      head,
+      intro && h("p", { class: "muted sub" }, intro),
+      h("pre", { class: "snippet" }, env),
+      launch && h("div", { class: "muted sub" }, "Or run: " + launch));
+  };
   return h("div", { class: "stack" }, head("Connect a client", "Create a client key first (Client keys page), then use it below."),
-    h("div", { class: "card" },
-      snip("Hermes and other OpenAI-compatible clients", "base_url = " + base + "/v1\napi_key  = <your client key>\nmodel    = " + model),
-      snip("Claude Code (Anthropic API, for example with DeepSeek)", "export ANTHROPIC_BASE_URL=" + base + "\nexport ANTHROPIC_AUTH_TOKEN=<your client key>\nexport ANTHROPIC_MODEL=" + model + "\nexport ANTHROPIC_DEFAULT_OPUS_MODEL=" + model + "\nexport ANTHROPIC_DEFAULT_SONNET_MODEL=" + model + "\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL=" + model + "\nexport ANTHROPIC_SMALL_FAST_MODEL=" + model + "\nclaude"),
-      snip("curl", "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer <your client key>\" \\\n  -d '{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'")),
-    h("p", { class: "muted" }, "Model names are combo names. Use provider/model (for example deepseek/deepseek-flash) to target one model directly, or auto and auto/cheap to let Archway choose among every target you have configured. Aliases in config.json (for example \"claude-opus-*\": \"smart\") map names a client insists on to a combo."));
+    setupCard("Claude Code (Anthropic API)",
+      "Point the Claude Code CLI at Archway. Model names are combo names, for example " + model + ".",
+      "export ANTHROPIC_BASE_URL=" + base + "\nexport ANTHROPIC_AUTH_TOKEN=<your client key>\nexport ANTHROPIC_MODEL=" + model + "\nexport ANTHROPIC_DEFAULT_OPUS_MODEL=" + model + "\nexport ANTHROPIC_DEFAULT_SONNET_MODEL=" + model + "\nexport ANTHROPIC_DEFAULT_HAIKU_MODEL=" + model + "\nexport ANTHROPIC_SMALL_FAST_MODEL=" + model,
+      "archway launch claude --model " + model),
+    setupCard("Codex CLI (OpenAI Responses API)",
+      "Archway serves /v1/responses, which is what Codex uses. Set the base URL and key, then choose the model inside Codex.",
+      "export OPENAI_BASE_URL=" + base + "/v1\nexport OPENAI_API_BASE=" + base + "/v1\nexport OPENAI_API_KEY=<your client key>",
+      "archway launch codex --model " + model),
+    setupCard("Hermes and other OpenAI-compatible clients",
+      "Set base_url to Archway and use a client key created with `archway keys create`.",
+      "base_url = " + base + "/v1\napi_key  = <your client key>\nmodel    = " + model,
+      "archway launch hermes --model " + model),
+    setupCard("Cline and VS Code extensions",
+      "In the extension settings choose OpenAI Compatible, then fill in the values below. Model is a combo name such as " + model + ".",
+      "API provider : OpenAI Compatible\nBase URL     : " + base + "/v1\nAPI key      : <your client key>\nModel ID     : " + model),
+    snip("curl", "curl " + base + "/v1/chat/completions \\\n  -H \"Authorization: Bearer <your client key>\" \\\n  -d '{\"model\":\"" + model + "\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}'"),
+    h("p", { class: "muted" }, "Use provider/model (for example deepseek/deepseek-flash) to target one model directly, or auto, auto/cheap, auto/fast and auto/coding to let Archway choose among every target you have configured. Aliases (for example \"claude-opus-*\": \"smart\") map names a client insists on to a combo; edit them on the Combos page."));
+};
+
+// Free-tier tracker: what each provider documents for its free tier, next to
+// what this router has counted against the matching provider today.
+pages.freetiers = async () => {
+  const [ft, provs] = await Promise.all([api("freetiers").catch(() => []), api("providers")]);
+  const hostOf = (u) => { try { return new URL(u).host; } catch (err) { return ""; } };
+  const byHost = Object.fromEntries(provs.map((p) => [hostOf(p.base_url), p]));
+  const rows = ft.map((f) => ({ f, live: byHost[f.host] }));
+  return h("div", { class: "stack" },
+    head("Free tiers", "What each provider documents for its free tier, next to what you have used today. Numbers change without notice: check the source link before relying on them."),
+    h("div", { class: "card" }, table([
+      { label: "Provider", render: ({ f, live }) => h("div", {},
+        h("strong", {}, f.label), h("div", { class: "muted mono" }, f.host),
+        live && h("div", { class: "muted sub" }, "configured as \"" + live.name + "\"")) },
+      { label: "Free tier", render: ({ f }) => h("span", { class: "muted" }, f.note) },
+      { label: "Documented limits", render: ({ f }) => [f.rpm && plural(f.rpm, "req") + "/min", f.daily_requests && plural(f.daily_requests, "req") + "/day", f.daily_tokens && fmt(f.daily_tokens) + " tok/day"].filter(Boolean).join(", ") || "see source" },
+      { label: "Your use today", render: ({ f, live }) => live
+        ? h("div", {}, fmt(live.today_requests) + (f.daily_requests ? " / " + fmt(f.daily_requests) : "") + " req", bar(live.today_requests || 0, f.daily_requests || live.daily_requests))
+        : h("span", { class: "muted" }, "not configured") },
+      { label: "Status", render: ({ live }) => live ? pill("in use", "ok") : pill("not added", "off") },
+      { label: "", render: ({ f }) => h("a", { href: f.source, target: "_blank", rel: "noopener noreferrer" }, "rate limits") },
+    ], rows, "No free-tier data. Add providers on the Providers page; presets marked with a note have a documented free tier.", { label: "Free tiers" })));
 };
 
 // ---------- shell ----------
 
 function showLogin(msg) {
   clearInterval(timer);
+  ++routeGen;
+  main.replaceChildren(); // never leave the previous session's data on screen
+  $("skip").classList.add("hidden");
   $("app").classList.add("hidden");
   $("login").classList.remove("hidden");
   $("login-error").textContent = msg || "";
@@ -683,7 +835,8 @@ async function route(auto) {
 function start() {
   $("login").classList.add("hidden");
   $("app").classList.remove("hidden");
-  route();
+  $("skip").classList.remove("hidden");
+  route().then(() => main.focus({ preventScroll: true }), () => {});
   clearInterval(timer);
   timer = setInterval(() => { if (["overview", "requests"].includes(currentPage())) route(true); }, 5000);
 }

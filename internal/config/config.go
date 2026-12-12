@@ -15,6 +15,10 @@ type Target struct {
 	Provider string `json:"provider"`
 	Model    string `json:"model"`
 	Weight   int    `json:"weight,omitempty"` // share for the "weighted" strategy, default 1
+	// Tags is a comma-separated list of labels on a target, e.g. "coding".
+	// Target stays comparable (it is used as a map key), so tags are a plain
+	// string. The coding strategy and the auto/coding combo read them.
+	Tags string `json:"tags,omitempty"`
 }
 
 func (t Target) String() string { return t.Provider + "/" + t.Model }
@@ -66,7 +70,7 @@ type Combo struct {
 
 func validStrategy(s string) bool {
 	switch s {
-	case "priority", "last-good", "round-robin", "weighted", "cost-optimized", "headroom":
+	case "priority", "last-good", "round-robin", "weighted", "cost-optimized", "headroom", "fast", "coding":
 		return true
 	}
 	return false
@@ -75,6 +79,20 @@ func validStrategy(s string) bool {
 type Budget struct {
 	DailyUSD   float64 `json:"daily_usd"`   // per UTC day, 0 = no cap
 	MonthlyUSD float64 `json:"monthly_usd"` // per UTC month, 0 = no cap
+	// WarningPct shows a warning on the Overview once this share of any cap is
+	// spent (default 80, 0 = 80, negative disables).
+	WarningPct float64 `json:"warning_pct"`
+	// Keys caps spending per client key. The map key is the key id (preferred)
+	// or the key name shown in `archway keys list`.
+	Keys map[string]Limit `json:"keys"`
+	// Combos caps spending per combo, by the name the client sends.
+	Combos map[string]Limit `json:"combos"`
+}
+
+// Limit is a spending cap in USD.
+type Limit struct {
+	DailyUSD   float64 `json:"daily_usd"`
+	MonthlyUSD float64 `json:"monthly_usd"`
 }
 
 type Breaker struct {
@@ -138,6 +156,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Breaker.CooldownSec == 0 {
 		c.Breaker.CooldownSec = 30
 	}
+	if c.Budget.WarningPct == 0 {
+		c.Budget.WarningPct = 80
+	}
 	for i := range c.Providers {
 		if c.Providers[i].Type == "" {
 			c.Providers[i].Type = "openai"
@@ -160,7 +181,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate provider %q", p.Name)
 		}
 		provs[p.Name] = true
-		if p.Type != "openai" {
+		if p.Type != "openai" && p.Type != "anthropic" {
 			return fmt.Errorf("config: provider %q: unsupported type %q", p.Name, p.Type)
 		}
 		if !strings.HasPrefix(p.BaseURL, "http://") && !strings.HasPrefix(p.BaseURL, "https://") {
@@ -175,6 +196,22 @@ func (c *Config) Validate() error {
 	}
 	if c.Budget.DailyUSD < 0 || c.Budget.MonthlyUSD < 0 {
 		return fmt.Errorf("config: budget caps cannot be negative")
+	}
+	for id, l := range c.Budget.Keys {
+		if id == "" {
+			return fmt.Errorf("config: budget.keys needs a key id or name")
+		}
+		if l.DailyUSD < 0 || l.MonthlyUSD < 0 {
+			return fmt.Errorf("config: budget.keys[%q]: caps cannot be negative", id)
+		}
+	}
+	for name, l := range c.Budget.Combos {
+		if name == "" {
+			return fmt.Errorf("config: budget.combos needs a combo name")
+		}
+		if l.DailyUSD < 0 || l.MonthlyUSD < 0 {
+			return fmt.Errorf("config: budget.combos[%q]: caps cannot be negative", name)
+		}
 	}
 	for pat, target := range c.Aliases {
 		if _, err := path.Match(pat, ""); err != nil || pat == "" || target == "" {

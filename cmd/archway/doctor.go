@@ -111,6 +111,11 @@ func doctorChecks(cfgPath string, cfg *config.Config, cfgErr error, getenv func(
 			add("ok", "client keys", fmt.Sprintf("%d", len(list)), "")
 		}
 	}
+	// archway launch caches a plaintext client key so it can start the router
+	// without asking again. Say so, so it can be revoked deliberately.
+	if p := filepath.Join(cfg.DataDir, "launch.key"); fileExists(p) {
+		add("info", "launch key", p+" is a client key created by `archway launch`", "revoke it on the Client keys page if you no longer use the launcher")
+	}
 	return out
 }
 

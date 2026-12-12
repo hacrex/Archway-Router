@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
 
+	"github.com/example/archway/internal/budget"
 	"github.com/example/archway/internal/config"
 	"github.com/example/archway/internal/router"
 )
@@ -33,8 +35,10 @@ type provider struct {
 }
 
 type fileData struct {
-	Providers []provider     `json:"providers"`
-	Combos    []config.Combo `json:"combos"`
+	Providers []provider        `json:"providers"`
+	Combos    []config.Combo    `json:"combos"`
+	Aliases   map[string]string `json:"aliases,omitempty"`
+	Budget    *config.Budget    `json:"budget,omitempty"`
 }
 
 // ProviderInput is what the UI sends. Keys nil or empty means "keep stored keys"
@@ -70,10 +74,12 @@ type ComboView struct {
 }
 
 type View struct {
-	KeyStorage bool           `json:"key_storage"` // false when ARCHWAY_MASTER_KEY is not set
-	Providers  []ProviderView `json:"providers"`
-	Combos     []ComboView    `json:"combos"`
-	Presets    []Preset       `json:"presets"`
+	KeyStorage bool              `json:"key_storage"` // false when ARCHWAY_MASTER_KEY is not set
+	Providers  []ProviderView    `json:"providers"`
+	Combos     []ComboView       `json:"combos"`
+	Presets    []Preset          `json:"presets"`
+	Aliases    map[string]string `json:"aliases"`
+	Budget     *config.Budget    `json:"budget"`
 }
 
 // Manager merges config.json (read-only) with UI-managed entries and applies
@@ -85,6 +91,7 @@ type Manager struct {
 	base   *config.Config
 	data   fileData
 	rt     *router.Router
+	budget *budget.Guard
 }
 
 func Open(dataDir string, base *config.Config, master []byte) (*Manager, error) {
@@ -110,6 +117,9 @@ func Open(dataDir string, base *config.Config, master []byte) (*Manager, error) 
 // Attach connects the router that receives hot reloads.
 func (m *Manager) Attach(rt *router.Router) { m.rt = rt }
 
+// AttachBudget connects the budget guard that receives cap reloads.
+func (m *Manager) AttachBudget(g *budget.Guard) { m.budget = g }
+
 func (m *Manager) KeyStorage() bool { return len(m.master) == 32 }
 
 // Effective is the merged config the router should run.
@@ -124,6 +134,20 @@ func (m *Manager) effective(d fileData) (*config.Config, error) {
 	c := *m.base
 	c.Providers = append([]config.Provider(nil), m.base.Providers...)
 	c.Combos = append([]config.Combo(nil), m.base.Combos...)
+	// Aliases merge: config.json entries stay, UI adds or overrides by pattern.
+	if len(d.Aliases) > 0 {
+		c.Aliases = map[string]string{}
+		for k, v := range m.base.Aliases {
+			c.Aliases[k] = v
+		}
+		for k, v := range d.Aliases {
+			c.Aliases[k] = v
+		}
+	}
+	// Budget overlay: when the UI saved one, it replaces the file's wholesale.
+	if d.Budget != nil {
+		c.Budget = *d.Budget
+	}
 	for _, p := range d.Providers {
 		cp := config.Provider{Name: p.Name, Type: "openai", BaseURL: p.BaseURL, RPM: p.RPM, MaxConcurrent: p.MaxConcurrent,
 			DailyRequests: p.DailyRequests, DailyTokens: p.DailyTokens, StaticKeys: []string{}}
@@ -185,6 +209,9 @@ func (m *Manager) commit(d fileData) error {
 	m.data = d
 	if m.rt != nil {
 		m.rt.Reload(eff)
+	}
+	if m.budget != nil {
+		m.budget.SetCaps(eff.Budget)
 	}
 	return nil
 }
@@ -340,10 +367,102 @@ func (m *Manager) DeleteCombo(name string) error {
 	return m.commit(d)
 }
 
+// SetAliases replaces the UI-managed alias set. Patterns are validated with
+// path.Match, targets must be non-empty.
+func (m *Manager) SetAliases(aliases map[string]string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	clean := map[string]string{}
+	for pat, target := range aliases {
+		pat, target = strings.TrimSpace(pat), strings.TrimSpace(target)
+		if pat == "" || target == "" {
+			return fmt.Errorf("alias %q -> %q: pattern and target are required", pat, target)
+		}
+		if _, err := path.Match(pat, ""); err != nil {
+			return fmt.Errorf("alias pattern %q is not valid", pat)
+		}
+		clean[pat] = target
+	}
+	d := clone(m.data)
+	d.Aliases = clean
+	return m.commit(d)
+}
+
+// SetBudget saves the budget overlay. Zero values keep the global defaults.
+func (m *Manager) SetBudget(b config.Budget) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if b.DailyUSD < 0 || b.MonthlyUSD < 0 || b.WarningPct < 0 {
+		return errors.New("budget caps cannot be negative")
+	}
+	for id, l := range b.Keys {
+		if id == "" || l.DailyUSD < 0 || l.MonthlyUSD < 0 {
+			return fmt.Errorf("budget.keys[%q] is not valid", id)
+		}
+	}
+	for name, l := range b.Combos {
+		if name == "" || l.DailyUSD < 0 || l.MonthlyUSD < 0 {
+			return fmt.Errorf("budget.combos[%q] is not valid", name)
+		}
+	}
+	d := clone(m.data)
+	dc := b
+	d.Budget = &dc
+	return m.commit(d)
+}
+
+// Aliases returns the merged alias view (file entries plus UI entries).
+func (m *Manager) Aliases() map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := map[string]string{}
+	for k, v := range m.base.Aliases {
+		out[k] = v
+	}
+	for k, v := range m.data.Aliases {
+		out[k] = v
+	}
+	return out
+}
+
+// Budget returns the effective budget settings.
+func (m *Manager) Budget() config.Budget {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.data.Budget != nil {
+		return *m.data.Budget
+	}
+	return m.base.Budget
+}
+
+// AliasSource says which side owns a pattern: "file" or "ui".
+func (m *Manager) AliasSource(pattern string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.data.Aliases[pattern]; ok {
+		return "ui"
+	}
+	return "file"
+}
+
 func (m *Manager) View() View {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	v := View{KeyStorage: m.KeyStorage(), Presets: Presets, Providers: []ProviderView{}, Combos: []ComboView{}}
+	v := View{KeyStorage: m.KeyStorage(), Presets: Presets, Providers: []ProviderView{}, Combos: []ComboView{},
+		Aliases: map[string]string{}}
+	for k, val := range m.base.Aliases {
+		v.Aliases[k] = val
+	}
+	for k, val := range m.data.Aliases {
+		v.Aliases[k] = val
+	}
+	if m.data.Budget != nil {
+		b := *m.data.Budget
+		v.Budget = &b
+	} else {
+		b := m.base.Budget
+		v.Budget = &b
+	}
 	for _, p := range m.base.Providers {
 		v.Providers = append(v.Providers, ProviderView{Name: p.Name, BaseURL: p.BaseURL, Source: "file", RPM: p.RPM,
 			MaxConcurrent: p.MaxConcurrent, DailyRequests: p.DailyRequests, DailyTokens: p.DailyTokens, KeyEnvs: p.KeyEnvs, KeyHints: []string{}})

@@ -212,6 +212,11 @@ func serviceCmd(args []string) error {
 	if len(args) == 0 {
 		return errors.New("usage: archway service install|uninstall|status")
 	}
+	fs := flag.NewFlagSet("service "+args[0], flag.ExitOnError)
+	configFlag := fs.String("config", "", "config file")
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -219,11 +224,8 @@ func serviceCmd(args []string) error {
 	if exe, err = filepath.EvalSymlinks(exe); err != nil {
 		return err
 	}
-	dir, err := userDir()
-	if err != nil {
-		return err
-	}
-	cfg := filepath.Join(dir, "config.json")
+	cfg := resolveConfigPath(*configFlag)
+	dir := filepath.Dir(cfg)
 	home, _ := os.UserHomeDir()
 
 	switch args[0] {

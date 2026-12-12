@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/example/archway/internal/adapter"
 	"github.com/example/archway/internal/anthropic"
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/router"
@@ -32,10 +33,23 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		writeAnthropicErr(w, http.StatusForbidden, "this key may not use that model")
 		return
 	}
+	// Build the dispatch payload in both formats: the OpenAI translation for
+	// openai-type targets, and the raw Anthropic body for anthropic-type
+	// targets (DeepSeek, custom), so tools and thinking blocks pass through
+	// without conversion.
+	acceptsAnthropic := s.Router.AcceptsKind(req.Model, adapter.KindAnthropic)
 	oai, err := anthropic.ToOpenAI(&req, s.StreamUsage)
-	if err != nil {
+	if err != nil && !acceptsAnthropic {
 		writeAnthropicErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	pl := router.Payload{Kind: adapter.KindOpenAI, Body: oai}
+	if acceptsAnthropic {
+		pl.Anthropic = raw
+		if err != nil {
+			pl.Kind = adapter.KindAnthropic
+			pl.Body = raw
+		}
 	}
 
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: req.Model, Stream: req.Stream}
@@ -46,12 +60,17 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		}
 	}()
 
-	if msg := s.Budget.Check(); msg != "" {
+	if msg, skipPriced := s.budgetPlan(k, req.Model); msg != "" {
 		rec.Status, rec.Err = http.StatusPaymentRequired, msg
 		writeAnthropicErr(w, rec.Status, msg)
 		return
+	} else if skipPriced {
+		pl.SkipPriced = true
 	}
-	out, err := s.Router.Dispatch(r.Context(), req.Model, oai)
+	if msg := s.budgetWarning(); msg != "" {
+		w.Header().Set("X-Archway-Budget-Warning", msg)
+	}
+	out, err := s.Router.DispatchPayload(r.Context(), req.Model, pl)
 	if err != nil {
 		var af *router.AllFailedError
 		switch {
@@ -91,6 +110,10 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	tap := &usageTap{stream: req.Stream}
 	src := io.TeeReader(out.Resp.Body, tap)
 	w.Header().Set("X-Archway-Target", rec.Target)
+	// An anthropic-type provider already answers in the Anthropic shape, so its
+	// response is passed through untouched. Converting it would drop thinking
+	// blocks, tool calls and usage.
+	native := s.Router.TargetKind(out.Target) == adapter.KindAnthropic
 
 	if !req.Stream {
 		body, err := io.ReadAll(io.LimitReader(src, 16<<20))
@@ -99,11 +122,13 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			writeAnthropicErr(w, rec.Status, "upstream read failed")
 			return
 		}
-		conv, err := anthropic.ConvertResponse(body, req.Model)
-		if err != nil {
-			rec.Status, rec.Err = http.StatusBadGateway, err.Error()
-			writeAnthropicErr(w, rec.Status, err.Error())
-			return
+		conv := body
+		if !native {
+			if conv, err = anthropic.ConvertResponse(body, req.Model); err != nil {
+				rec.Status, rec.Err = http.StatusBadGateway, err.Error()
+				writeAnthropicErr(w, rec.Status, err.Error())
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		n, _ := w.Write(conv)
@@ -114,17 +139,25 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		h.Set("Cache-Control", "no-cache")
 		h.Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
-		f, _ := w.(http.Flusher)
-		cw := &countWriter{w: w}
-		sc := anthropic.NewStreamConverter(cw, func() {
-			if f != nil {
-				f.Flush()
+		if native {
+			n, cerr := copyFlush(w, src)
+			rec.Bytes = n
+			if cerr != nil && r.Context().Err() == nil {
+				rec.Err = "stream interrupted: " + cerr.Error()
 			}
-		}, req.Model)
-		if err := sc.Run(src); err != nil && r.Context().Err() == nil {
-			rec.Err = "stream interrupted: " + err.Error()
+		} else {
+			f, _ := w.(http.Flusher)
+			cw := &countWriter{w: w}
+			sc := anthropic.NewStreamConverter(cw, func() {
+				if f != nil {
+					f.Flush()
+				}
+			}, req.Model)
+			if err := sc.Run(src); err != nil && r.Context().Err() == nil {
+				rec.Err = "stream interrupted: " + err.Error()
+			}
+			rec.Bytes = cw.n
 		}
-		rec.Bytes = cw.n
 	}
 	rec.TokensIn, rec.TokensOut = tap.Result()
 	rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
@@ -137,6 +170,15 @@ func (s *Server) countTokens(w http.ResponseWriter, r *http.Request, k *auth.Key
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {
 		writeAnthropicErr(w, http.StatusRequestEntityTooLarge, "request body too large or unreadable")
+		return
+	}
+	var req anthropic.Request
+	if err := json.Unmarshal(raw, &req); err != nil || req.Model == "" {
+		writeAnthropicErr(w, http.StatusBadRequest, "body must be JSON with a model field")
+		return
+	}
+	if !k.Allows(req.Model) {
+		writeAnthropicErr(w, http.StatusForbidden, "this key may not use that model")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

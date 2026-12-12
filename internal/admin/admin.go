@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -68,6 +69,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/discover", s.guard(s.discover))
 	mux.HandleFunc("PUT /admin/api/combos/{name}", s.guard(s.upsertCombo))
 	mux.HandleFunc("DELETE /admin/api/combos/{name}", s.guard(s.deleteCombo))
+	mux.HandleFunc("GET /admin/api/aliases", s.guard(s.getAliases))
+	mux.HandleFunc("POST /admin/api/aliases", s.guard(s.putAliases))
+	mux.HandleFunc("GET /admin/api/budget", s.guard(s.getBudget))
+	mux.HandleFunc("PUT /admin/api/budget", s.guard(s.putBudget))
+	mux.HandleFunc("GET /admin/api/freetiers", s.guard(s.freeTiers))
 	return mux
 }
 
@@ -120,8 +126,9 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		}
 		clients = append(clients, client{u, n})
 	}
+	summary := store.Summarize(recs)
 	var total store.Row
-	for _, x := range store.Summarize(recs) {
+	for _, x := range summary {
 		total.Requests += x.Requests
 		total.Errors += x.Errors
 		total.ClientErrors += x.ClientErrors
@@ -146,10 +153,11 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	var bud map[string]any
 	if s.Budget.Enabled() {
 		d, m := s.Budget.Spend()
-		bud = map[string]any{"daily_usd": s.Budget.Daily, "monthly_usd": s.Budget.Monthly, "spent_day": d, "spent_month": m}
+		bud = map[string]any{"daily_usd": s.Budget.Daily, "monthly_usd": s.Budget.Monthly, "spent_day": d, "spent_month": m,
+			"warning_pct": s.Budget.WarningPct, "warning": s.Budget.Warning(), "keys": s.Budget.KeyCaps, "combos": s.Budget.ComboCaps}
 	}
 	writeJSON(w, map[string]any{
-		"budget": bud, "total": total, "targets": store.Summarize(recs), "providers": provs,
+		"budget": bud, "total": total, "targets": summary, "providers": provs,
 		"series": store.Hourly(recs, time.Now(), 24), "clients": clients,
 		"setup": map[string]any{
 			"providers_total": len(provs), "providers_with_keys": withKeys,
@@ -210,18 +218,12 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 	if all, err := s.Store.Recent(0); err == nil {
 		cut := time.Now().Add(-24 * time.Hour)
 		for _, u := range store.ByKey(all) {
-			usage[u.KeyID] = u
+			usage[u.KeyID] = u // keeps last_used for every key ever seen
 		}
-		recent := store.ByKey(filterSince(all, cut))
-		for _, u := range recent {
+		for _, u := range store.ByKey(filterSince(all, cut)) {
 			x := usage[u.KeyID]
-			x.Requests = u.Requests
+			x.Requests = u.Requests // 24h count only
 			usage[u.KeyID] = x
-		}
-		for id, x := range usage {
-			if x.Requests == 0 { // keep last_used but zero the 24h count
-				usage[id] = x
-			}
 		}
 	}
 	out := []view{}
@@ -385,6 +387,83 @@ func (s *Server) deleteCombo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// ---- Aliases, budget and free-tier reference (UI editing) ----
+
+func (s *Server) getAliases(w http.ResponseWriter, r *http.Request) {
+	if !s.editable(w) {
+		return
+	}
+	aliases := s.Manager.Aliases()
+	sources := map[string]string{}
+	for pat := range aliases {
+		sources[pat] = s.Manager.AliasSource(pat)
+	}
+	writeJSON(w, map[string]any{"aliases": aliases, "sources": sources})
+}
+
+func (s *Server) putAliases(w http.ResponseWriter, r *http.Request) {
+	if !s.editable(w) {
+		return
+	}
+	var in struct {
+		Aliases map[string]string `json:"aliases"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&in); err != nil {
+		writeErr(w, 400, "invalid JSON body")
+		return
+	}
+	if err := s.Manager.SetAliases(in.Aliases); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+func (s *Server) getBudget(w http.ResponseWriter, r *http.Request) {
+	if !s.editable(w) {
+		return
+	}
+	b := s.Manager.Budget()
+	writeJSON(w, map[string]any{"budget": b})
+}
+
+func (s *Server) putBudget(w http.ResponseWriter, r *http.Request) {
+	if !s.editable(w) {
+		return
+	}
+	var in struct {
+		Budget config.Budget `json:"budget"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 256<<10)).Decode(&in); err != nil {
+		writeErr(w, 400, "invalid JSON body")
+		return
+	}
+	if err := s.Manager.SetBudget(in.Budget); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	writeJSON(w, map[string]bool{"ok": true})
+}
+
+// freeTiers lists documented free-tier limits, matched against the live
+// providers by host so the tracker page can pair them with real usage.
+func (s *Server) freeTiers(w http.ResponseWriter, r *http.Request) {
+	live := map[string]bool{}
+	for _, p := range s.Router.Providers() {
+		if u, err := url.Parse(p.BaseURL); err == nil {
+			live[u.Host] = true
+		}
+	}
+	out := []map[string]any{}
+	for _, ft := range managed.FreeTiers {
+		entry := map[string]any{"provider": ft.Provider, "host": ft.Host, "label": ft.Label, "note": ft.Note,
+			"daily_requests": ft.DailyRequests, "daily_tokens": ft.DailyTokens, "rpm": ft.RPM, "source": ft.Source,
+			"active": live[ft.Host]}
+		out = append(out, entry)
+	}
+	writeJSON(w, out)
 }
 
 func filterSince(recs []store.Record, t time.Time) []store.Record {

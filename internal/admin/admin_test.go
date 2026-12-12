@@ -235,3 +235,79 @@ func TestModelsEndpoint(t *testing.T) {
 		t.Fatal("models endpoint needs the token")
 	}
 }
+
+func TestAliasCRUD(t *testing.T) {
+	srv, _ := setup(t)
+	// list is empty at first
+	r, body := call(t, srv, "GET", "/admin/api/aliases", tok, "")
+	if r.StatusCode != 200 || !strings.Contains(body, `"aliases":{}`) {
+		t.Fatalf("empty aliases: %d %s", r.StatusCode, body)
+	}
+	// create
+	r, body = call(t, srv, "POST", "/admin/api/aliases", tok, `{"aliases":{"claude-opus-*":"smart","claude-haiku-*":"fast"}}`)
+	if r.StatusCode != 200 {
+		t.Fatalf("create alias: %d %s", r.StatusCode, body)
+	}
+	// list now has both, sources say ui
+	r, body = call(t, srv, "GET", "/admin/api/aliases", tok, "")
+	for _, want := range []string{`"claude-opus-*":"smart"`, `"claude-haiku-*":"fast"`, `"claude-opus-*":"ui"`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("alias list missing %q: %s", want, body)
+		}
+	}
+	// replace with a smaller set deletes the rest
+	r, body = call(t, srv, "POST", "/admin/api/aliases", tok, `{"aliases":{"claude-opus-*":"smart"}}`)
+	if r.StatusCode != 200 {
+		t.Fatalf("replace alias: %d %s", r.StatusCode, body)
+	}
+	r, body = call(t, srv, "GET", "/admin/api/aliases", tok, "")
+	if strings.Contains(body, "claude-haiku-*") {
+		t.Fatal("replaced alias set should not contain the removed alias: " + body)
+	}
+	if !strings.Contains(body, `"claude-opus-*":"smart"`) {
+		t.Fatal("kept alias missing: " + body)
+	}
+	// bad pattern is rejected
+	r, body = call(t, srv, "POST", "/admin/api/aliases", tok, `{"aliases":{"[":"smart"}}`)
+	if r.StatusCode != 400 {
+		t.Fatalf("bad alias pattern: %d %s", r.StatusCode, body)
+	}
+	r, body = call(t, srv, "POST", "/admin/api/aliases", "", "")
+	if r.StatusCode != 401 {
+		t.Fatal("alias write needs the token")
+	}
+}
+
+func TestBudgetAPI(t *testing.T) {
+	srv, _ := setup(t)
+	r, body := call(t, srv, "GET", "/admin/api/budget", tok, "")
+	if r.StatusCode != 200 {
+		t.Fatalf("get budget: %d %s", r.StatusCode, body)
+	}
+	// no caps -> zero budget with the default 80% warning share
+	for _, want := range []string{`"daily_usd":0`, `"monthly_usd":0`, `"warning_pct":80`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("empty budget missing %q: %s", want, body)
+		}
+	}
+	// set global caps + warning_pct
+	r, body = call(t, srv, "PUT", "/admin/api/budget", tok, `{"budget":{"daily_usd":5,"monthly_usd":50,"warning_pct":90,"keys":{"k1":{"daily_usd":1}},"combos":{"c":{"monthly_usd":2}}}}`)
+	if r.StatusCode != 200 {
+		t.Fatalf("put budget: %d %s", r.StatusCode, body)
+	}
+	r, body = call(t, srv, "GET", "/admin/api/budget", tok, "")
+	for _, want := range []string{`"daily_usd":5`, `"monthly_usd":50`, `"warning_pct":90`, `"k1"`, `"monthly_usd":2`} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("budget missing %q: %s", want, body)
+		}
+	}
+	// negative cap rejected
+	r, body = call(t, srv, "PUT", "/admin/api/budget", tok, `{"budget":{"daily_usd":-1}}`)
+	if r.StatusCode != 400 {
+		t.Fatalf("negative cap: %d %s", r.StatusCode, body)
+	}
+	r, body = call(t, srv, "PUT", "/admin/api/budget", "", "")
+	if r.StatusCode != 401 {
+		t.Fatal("budget write needs the token")
+	}
+}

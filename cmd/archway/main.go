@@ -161,9 +161,12 @@ func serve(args []string) error {
 	rt := router.New(cfg, router.Options{})
 	mgr.Attach(rt)
 	seedQuota(rt, st, log)
-	guard := &budget.Guard{Store: st, Daily: cfg.Budget.DailyUSD, Monthly: cfg.Budget.MonthlyUSD}
+	guard := &budget.Guard{Store: st, Daily: cfg.Budget.DailyUSD, Monthly: cfg.Budget.MonthlyUSD,
+		KeyCaps: cfg.Budget.Keys, ComboCaps: cfg.Budget.Combos, WarningPct: cfg.Budget.WarningPct}
+	mgr.AttachBudget(guard)
 	if guard.Enabled() {
-		log.Info("budget caps on", "daily_usd", guard.Daily, "monthly_usd", guard.Monthly)
+		log.Info("budget caps on", "daily_usd", guard.Daily, "monthly_usd", guard.Monthly,
+			"key_caps", len(guard.KeyCaps), "combo_caps", len(guard.ComboCaps))
 	}
 	srv := &api.Server{Router: rt, Keys: ks, Store: st, Log: log, StreamUsage: !cfg.DisableStreamUsage, Budget: guard}
 	root := http.NewServeMux()

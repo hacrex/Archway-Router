@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/example/archway/internal/config"
 )
@@ -128,5 +129,28 @@ func TestConfigRejectsBadStrategyAliasAndWeight(t *testing.T) {
 	c.Aliases = map[string]string{"[": "c"}
 	if c.Validate() == nil {
 		t.Fatal("bad alias pattern accepted")
+	}
+}
+
+func TestFastOrdersByLowestLatency(t *testing.T) {
+	lat := map[string]time.Duration{"a": 200 * time.Millisecond, "b": 50 * time.Millisecond}
+	s := Fast{Lat: func(t config.Target) (time.Duration, bool) {
+		d, ok := lat[t.Provider]; return d, ok
+	}}
+	ts := []config.Target{tg("a"), tg("b"), tg("c")}
+	got := names(s.Order(ts))
+	if got != "b,a,c" {
+		t.Fatalf("fast should try b (50ms) then a (200ms) then unmeasured c, got %s", got)
+	}
+}
+
+func TestCodingOrdersCodingTargetsFirst(t *testing.T) {
+	s := Coding{Is: func(t config.Target) bool {
+		return t.Tags == "coding" || strings.Contains(t.Model, "code")
+	}}
+	ts := []config.Target{tg("a"), {Provider: "coder", Model: "deepseek-coder", Tags: "coding"}, tg("b"), {Provider: "qwen", Model: "qwen-code"}}
+	got := names(s.Order(ts))
+	if got != "coder,qwen,a,b" {
+		t.Fatalf("coding should put tagged/code-named targets first, got %s", got)
 	}
 }

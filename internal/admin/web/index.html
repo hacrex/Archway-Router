@@ -8,12 +8,13 @@
 </head>
 <body>
 <a id="skip" class="skip" href="#main">Skip to content</a>
+<noscript><p class="notice warn">This dashboard needs JavaScript. Everything it does is also available from the CLI: <code>archway stats</code>, <code>archway keys list</code>, <code>archway doctor</code>.</p></noscript>
 <div id="login" class="login hidden">
   <form id="login-form" class="card login-card">
     <h1><svg class="mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V11a9 9 0 0 1 18 0v10"/><path d="M8 21v-9.5a4 4 0 0 1 8 0V21"/></svg> Archway</h1>
     <p class="muted">Enter the admin token (the value of <code>ARCHWAY_ADMIN_TOKEN</code>).</p>
     <label for="token">Admin token</label>
-    <input id="token" type="password" autocomplete="current-password" required>
+    <input id="token" type="password" autocomplete="off" spellcheck="false" required>
     <p id="login-error" class="error" role="alert"></p>
     <button class="btn primary" type="submit">Sign in</button>
   </form>
@@ -29,6 +30,7 @@
       <a href="#/keys" data-page="keys">Client keys</a>
       <a href="#/requests" data-page="requests">Requests</a>
       <a href="#/playground" data-page="playground">Playground</a>
+      <a href="#/freetiers" data-page="freetiers">Free tiers</a>
       <a href="#/connect" data-page="connect">Connect</a>
     </nav>
     <button id="logout" class="btn ghost">Sign out</button>

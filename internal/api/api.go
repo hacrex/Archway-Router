@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/example/archway/internal/adapter"
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/budget"
 	"github.com/example/archway/internal/router"
@@ -39,9 +40,47 @@ func (s *Server) Handler() http.Handler {
 	})
 	mux.HandleFunc("GET /v1/models", s.withAuth(s.models))
 	mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.chat))
+	mux.HandleFunc("POST /v1/responses", s.withAuth(s.responses))
 	mux.HandleFunc("POST /v1/messages", s.withAuth(s.messages))
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.withAuth(s.countTokens))
 	return mux
+}
+
+// budgetPlan decides how the budget layer treats one request. blocked holds a
+// 402 message when a cap is reached and no unpriced target can serve.
+// skipPriced is set when a cap is reached but a free target exists, so the
+// router falls back to free targets instead of refusing.
+func (s *Server) budgetPlan(k *auth.Key, model string) (blocked string, skipPriced bool) {
+	g := s.Budget
+	if !g.Enabled() {
+		return "", false
+	}
+	msgs := []string{}
+	if m := g.Check(); m != "" {
+		msgs = append(msgs, m)
+	}
+	if m := g.CheckKey(k); m != "" {
+		msgs = append(msgs, m)
+	}
+	if m := g.CheckCombo(model); m != "" {
+		msgs = append(msgs, m)
+	}
+	if len(msgs) == 0 {
+		return "", false
+	}
+	if s.Router.HasFreeTarget(model) {
+		return "", true
+	}
+	return msgs[0], false
+}
+
+// budgetWarning is the header value shown when any cap is past its warning
+// share. Empty when there is nothing to warn about.
+func (s *Server) budgetWarning() string {
+	if s.Budget == nil {
+		return ""
+	}
+	return s.Budget.Warning()
 }
 
 type authed func(http.ResponseWriter, *http.Request, *auth.Key)
@@ -109,15 +148,20 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		}
 	}()
 
-	if msg := s.Budget.Check(); msg != "" {
-		rec.Status, rec.Err = http.StatusPaymentRequired, msg
-		writeErr(w, rec.Status, "budget_exceeded", msg)
+	blocked, skipPriced := s.budgetPlan(k, probe.Model)
+	if blocked != "" {
+		rec.Status, rec.Err = http.StatusPaymentRequired, blocked
+		writeErr(w, rec.Status, "budget_exceeded", blocked)
 		return
+	}
+	if msg := s.budgetWarning(); msg != "" {
+		w.Header().Set("X-Archway-Budget-Warning", msg)
 	}
 	if probe.Stream && s.StreamUsage {
 		raw = withStreamUsage(raw)
 	}
-	out, err := s.Router.Dispatch(r.Context(), probe.Model, raw)
+	pl := router.Payload{Kind: adapter.KindOpenAI, Body: raw, SkipPriced: skipPriced}
+	out, err := s.Router.DispatchPayload(r.Context(), probe.Model, pl)
 	if err != nil {
 		var af *router.AllFailedError
 		switch {
@@ -176,6 +220,108 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		rec.Err = "stream interrupted: " + err.Error()
 		if probe.Stream {
 			w.Write([]byte("data: {\"error\":{\"message\":\"upstream stream interrupted\",\"type\":\"upstream_error\"}}\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}
+}
+
+// responses serves the OpenAI Responses API (/v1/responses), for Codex and
+// newer OpenAI clients. The body passes through to OpenAI-compatible
+// providers with only the model rewritten; streaming is SSE passthrough.
+func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	start := time.Now()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large or unreadable")
+		return
+	}
+	var probe struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil || probe.Model == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "body must be JSON with a model field")
+		return
+	}
+	if !k.Allows(probe.Model) {
+		writeErr(w, http.StatusForbidden, "permission_denied", "this key may not use that model")
+		return
+	}
+	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model, Stream: probe.Stream}
+	defer func() {
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		if err := s.Store.LogRequest(rec); err != nil {
+			s.Log.Error("request log write failed", "err", err)
+		}
+	}()
+	blocked, skipPriced := s.budgetPlan(k, probe.Model)
+	if blocked != "" {
+		rec.Status, rec.Err = http.StatusPaymentRequired, blocked
+		writeErr(w, rec.Status, "budget_exceeded", blocked)
+		return
+	}
+	if msg := s.budgetWarning(); msg != "" {
+		w.Header().Set("X-Archway-Budget-Warning", msg)
+	}
+	pl := router.Payload{Kind: adapter.KindResponses, Body: raw, SkipPriced: skipPriced}
+	out, err := s.Router.DispatchPayload(r.Context(), probe.Model, pl)
+	if err != nil {
+		var af *router.AllFailedError
+		switch {
+		case errors.Is(err, router.ErrNoCombo):
+			rec.Status = http.StatusNotFound
+			writeErr(w, rec.Status, "model_not_found", err.Error())
+		case errors.Is(err, context.Canceled):
+			rec.Status = 499
+		case errors.As(err, &af):
+			rec.Status = http.StatusServiceUnavailable
+			writeErr(w, rec.Status, "upstream_unavailable", err.Error())
+		default:
+			rec.Status = http.StatusBadRequest
+			writeErr(w, rec.Status, "invalid_request_error", err.Error())
+		}
+		rec.Err = err.Error()
+		if af != nil {
+			rec.Trail = af.Reasons
+		}
+		return
+	}
+	defer out.Resp.Body.Close()
+	rec.Target = out.Target.String()
+	rec.Status = out.Resp.StatusCode
+	if len(out.Trail) > 1 {
+		rec.Trail = out.Trail
+	}
+	h := w.Header()
+	for _, name := range []string{"Content-Type", "Cache-Control"} {
+		if v := out.Resp.Header.Get(name); v != "" {
+			h.Set(name, v)
+		}
+	}
+	h.Set("X-Archway-Target", rec.Target)
+	if probe.Stream {
+		h.Set("X-Accel-Buffering", "no")
+	}
+	w.WriteHeader(out.Resp.StatusCode)
+	var src io.Reader = out.Resp.Body
+	var tap *usageTap
+	if out.Resp.StatusCode/100 == 2 {
+		tap = &usageTap{stream: probe.Stream}
+		src = io.TeeReader(out.Resp.Body, tap)
+	}
+	n, err := copyFlush(w, src)
+	rec.Bytes = n
+	if tap != nil {
+		rec.TokensIn, rec.TokensOut = tap.Result()
+		rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
+		s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+	}
+	if err != nil && r.Context().Err() == nil {
+		rec.Err = "stream interrupted: " + err.Error()
+		if probe.Stream {
+			w.Write([]byte("event: error\ndata: {\"error\":{\"message\":\"upstream stream interrupted\",\"type\":\"upstream_error\"}}\n\n"))
 			if f, ok := w.(http.Flusher); ok {
 				f.Flush()
 			}

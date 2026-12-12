@@ -37,13 +37,20 @@ func setupWith(t *testing.T, upstream http.HandlerFunc, pricing map[string]confi
 	t.Helper()
 	up := httptest.NewServer(upstream)
 	t.Cleanup(up.Close)
-	cfg := &config.Config{
+	return setupWithConfig(t, &config.Config{
 		Retries: 1, FirstByteTimeoutSec: 5,
 		Breaker:   config.Breaker{Threshold: 3, CooldownSec: 30},
 		Providers: []config.Provider{{Name: "p", Type: "openai", BaseURL: up.URL}},
 		Pricing:   pricing,
 		Combos:    []config.Combo{{Name: "hermes", Strategy: "priority", Targets: []config.Target{{Provider: "p", Model: "real-model"}}}},
-	}
+	})
+}
+
+// setupWithConfig serves an arbitrary config, so tests can add anthropic-type
+// providers, extra combos or pricing without duplicating the harness.
+func setupWithConfig(t *testing.T, cfg *config.Config) *env {
+	t.Helper()
+	cfg.ApplyDefaults()
 	dir := t.TempDir()
 	ks, err := auth.Open(dir)
 	if err != nil {

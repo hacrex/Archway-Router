@@ -23,6 +23,19 @@ import (
 
 var ErrNoCombo = errors.New("unknown model or combo")
 
+// Payload carries one client request through the router. Body holds the
+// request in the format named by Kind. Anthropic optionally holds the same
+// request in Anthropic Messages format, so a combo that mixes provider types
+// can serve anthropic-type targets natively instead of skipping them.
+type Payload struct {
+	Kind      adapter.Kind // format of Body: openai, responses or anthropic
+	Body      []byte       // request body in the format given by Kind
+	Anthropic []byte       // optional Anthropic-format copy of the same request
+	// SkipPriced drops every target that has a price entry. The budget layer
+	// sets it when a cap is reached but an unpriced (free) target can serve.
+	SkipPriced bool
+}
+
 // AllFailedError means every target was tried (or skipped) without success.
 type AllFailedError struct{ Reasons []string }
 
@@ -33,6 +46,7 @@ func (e *AllFailedError) Error() string {
 type Provider struct {
 	Name    string
 	BaseURL string
+	Kind    adapter.Kind // openai or anthropic
 	Adapter adapter.Adapter
 	Keys    *KeyPool
 	Limiter *Limiter
@@ -74,6 +88,7 @@ type Router struct {
 	sleep     func(time.Duration)
 	pricing   map[string]config.Price
 	aliases   []aliasRule
+	lats      *latencyTracker
 }
 
 func New(cfg *config.Config, opt Options) *Router {
@@ -96,6 +111,7 @@ func New(cfg *config.Config, opt Options) *Router {
 		ttfb:      time.Duration(cfg.FirstByteTimeoutSec) * time.Second,
 		sleep:     sleep,
 		pricing:   cfg.Pricing,
+		lats:      newLatencyTracker(),
 	}
 	r.Reload(cfg)
 	return r
@@ -109,14 +125,23 @@ func (r *Router) Reload(cfg *config.Config) {
 	defer r.mu.Unlock()
 	provs := map[string]*Provider{}
 	for _, p := range cfg.Providers {
-		np := &Provider{Name: p.Name, BaseURL: p.BaseURL}
+		kind := adapter.KindOpenAI
+		if p.Type == "anthropic" {
+			kind = adapter.KindAnthropic
+		}
+		np := &Provider{Name: p.Name, BaseURL: p.BaseURL, Kind: kind}
 		if old := r.providers[p.Name]; old != nil {
 			old.Keys.SetKeys(p.Keys())
 			old.Limiter.SetLimits(p.RPM, p.MaxConcurrent)
 			old.Quota.SetLimits(p.DailyRequests, p.DailyTokens)
-			np.Adapter, np.Keys, np.Limiter, np.Quota = old.Adapter, old.Keys, old.Limiter, old.Quota
+			np.Keys, np.Limiter, np.Quota = old.Keys, old.Limiter, old.Quota
+			if old.Kind == kind {
+				np.Adapter = old.Adapter // keep connection pooling and state
+			} else {
+				np.Adapter = adapter.NewAdapter(kind) // provider type changed
+			}
 		} else {
-			np.Adapter = adapter.NewOpenAI()
+			np.Adapter = adapter.NewAdapter(kind)
 			np.Keys = NewKeyPool(p.Keys(), r.now)
 			np.Limiter = NewLimiter(p.RPM, p.MaxConcurrent, r.now)
 			np.Quota = NewQuota(p.DailyRequests, p.DailyTokens, r.now)
@@ -151,11 +176,22 @@ func (r *Router) settings() (int, time.Duration) {
 	return r.retries, r.ttfb
 }
 
-// SetAdapter swaps a provider's adapter (tests, future adapters).
+// SetAdapter swaps a provider's adapter (tests, future adapters). It takes the
+// write lock, so it may be called while requests are in flight.
 func (r *Router) SetAdapter(provider string, a adapter.Adapter) {
-	if p := r.prov(provider); p != nil {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if p := r.providers[provider]; p != nil {
 		p.Adapter = a
 	}
+}
+
+// adapterOf returns the provider's adapter. Callers must not read p.Adapter
+// directly: SetAdapter replaces it under the write lock.
+func (r *Router) adapterOf(p *Provider) adapter.Adapter {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return p.Adapter
 }
 
 func (r *Router) ComboNames() []string {
@@ -165,7 +201,7 @@ func (r *Router) ComboNames() []string {
 	for n := range r.combos {
 		out = append(out, n)
 	}
-	for _, n := range []string{"auto", "auto/cheap"} {
+	for _, n := range []string{"auto", "auto/cheap", "auto/fast", "auto/coding"} {
 		if _, ok := r.autoCombo(n); ok && r.combos[n] == nil {
 			out = append(out, n)
 		}
@@ -196,7 +232,72 @@ func (r *Router) Cost(t config.Target, in, out int64) float64 {
 	return (float64(in)*pr.In + float64(out)*pr.Out) / 1e6
 }
 
+// Priced reports whether a target has a nonzero price entry.
+func (r *Router) Priced(t config.Target) bool {
+	r.mu.RLock()
+	pr := r.pricing[t.Provider+"/"+t.Model]
+	r.mu.RUnlock()
+	return pr.In > 0 || pr.Out > 0
+}
+
+// HasFreeTarget reports whether any target of the named combo is unpriced,
+// so a budget cap can still be served for free.
+func (r *Router) HasFreeTarget(name string) bool {
+	combo, ok := r.Resolve(name)
+	if !ok {
+		return false
+	}
+	for _, t := range combo.Targets {
+		if !r.Priced(t) {
+			return true
+		}
+	}
+	return false
+}
+
+// AcceptsKind reports whether any target of the named combo runs on a
+// provider of the given kind (adapter.KindAnthropic and so on).
+func (r *Router) AcceptsKind(name string, kind adapter.Kind) bool {
+	combo, ok := r.Resolve(name)
+	if !ok {
+		return false
+	}
+	for _, t := range combo.Targets {
+		if p := r.prov(t.Provider); p != nil && p.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// TargetKind reports which API shape the provider serving a target speaks, so
+// callers can pass a native response through instead of converting it.
+func (r *Router) TargetKind(t config.Target) adapter.Kind {
+	if p := r.prov(t.Provider); p != nil {
+		return p.Kind
+	}
+	return adapter.KindOpenAI
+}
+
 func (r *Router) BreakerState(provider string) string { return r.breaker.State(provider) }
+
+// latencyOf returns the rolling average request latency for a target.
+func (r *Router) latencyOf(t config.Target) (time.Duration, bool) {
+	return r.lats.get(t)
+}
+
+// isCoding reports whether a target is tagged or named as a coding model.
+func (r *Router) isCoding(t config.Target) bool {
+	tags := "," + strings.ToLower(strings.ReplaceAll(t.Tags, " ", "")) + ","
+	if strings.Contains(tags, ",coding,") || strings.Contains(tags, ",code,") {
+		return true
+	}
+	if strings.Contains(tags, ",nocoding,") || strings.Contains(tags, ",notcoding,") {
+		return false
+	}
+	m := strings.ToLower(t.Model)
+	return strings.Contains(m, "code") // qwen-coder, deepseek-coder, glyph, ...
+}
 
 // Resolve maps a model name to a combo. Order: a combo by that name, the
 // built-in auto combos, "provider/model" as an ad hoc single target, then
@@ -233,7 +334,19 @@ func (r *Router) resolve(name string) (*Combo, bool) {
 	return nil, false
 }
 
+// Dispatch sends an OpenAI chat completions body. It is the compatibility
+// wrapper around DispatchPayload used by ping, the admin test button and tests.
 func (r *Router) Dispatch(ctx context.Context, name string, body []byte) (*Outcome, error) {
+	return r.DispatchPayload(ctx, name, Payload{Kind: adapter.KindOpenAI, Body: body})
+}
+
+// DispatchPayload picks a target for the request and falls back across
+// targets, keys and retries. Fallback only happens before the first response
+// byte reaches the client, so streams never get spliced.
+func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (*Outcome, error) {
+	if pl.Kind == "" {
+		pl.Kind = adapter.KindOpenAI
+	}
 	combo, ok := r.Resolve(name)
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrNoCombo, name)
@@ -257,14 +370,33 @@ func (r *Router) Dispatch(ctx context.Context, name string, body []byte) (*Outco
 			reasons = append(reasons, t.String()+": circuit open")
 			continue
 		}
+		if pl.SkipPriced && r.Priced(t) {
+			reasons = append(reasons, t.String()+": paid target skipped (budget cap reached)")
+			continue
+		}
+		body, kind := pl.Body, pl.Kind
+		switch {
+		case p.Kind == adapter.KindAnthropic:
+			if pl.Anthropic != nil {
+				body, kind = pl.Anthropic, adapter.KindAnthropic
+			} else {
+				reasons = append(reasons, t.String()+": provider needs the Anthropic format")
+				continue
+			}
+		case pl.Kind == adapter.KindAnthropic:
+			reasons = append(reasons, t.String()+": provider does not accept the Anthropic format")
+			continue
+		}
 		b, err := rewriteModel(body, t.Model)
 		if err != nil {
 			r.breaker.Neutral(p.Name)
 			return nil, err
 		}
-		out, err := r.tryTarget(ctx, p, t, b)
+		start := r.now()
+		out, err := r.tryTarget(ctx, p, t, b, kind)
 		if err == nil {
 			combo.Strategy.Success(t)
+			r.lats.record(t, r.now().Sub(start))
 			out.Trail = append(reasons, t.String()+": ok")
 			return out, nil
 		}
@@ -276,7 +408,7 @@ func (r *Router) Dispatch(ctx context.Context, name string, body []byte) (*Outco
 	return nil, &AllFailedError{Reasons: reasons}
 }
 
-func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte) (*Outcome, error) {
+func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind) (*Outcome, error) {
 	retries, ttfb := r.settings()
 	attempts := p.Keys.Len() + retries
 	if attempts < 1 {
@@ -301,7 +433,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			r.breaker.Neutral(p.Name)
 			return nil, err
 		}
-		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb)
+		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, kind)
 		if err != nil {
 			release()
 			if ctx.Err() != nil {
@@ -368,10 +500,10 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 // attempt performs one upstream call. For 2xx it waits for the first body
 // byte (bounded by the first-byte timeout) so a dead stream can still fall
 // back. The returned cancel must be called when the body is finished.
-func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb time.Duration) (*http.Response, context.CancelFunc, error) {
+func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb time.Duration, kind adapter.Kind) (*http.Response, context.CancelFunc, error) {
 	actx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(ttfb, cancel)
-	resp, err := p.Adapter.Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body})
+	resp, err := r.adapterOf(p).Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind})
 	if err != nil {
 		timer.Stop()
 		cancel()
@@ -643,7 +775,7 @@ func (r *Router) Models(ctx context.Context, provider string) ([]string, error) 
 	if p == nil {
 		return nil, fmt.Errorf("unknown provider %q", provider)
 	}
-	oa, ok := p.Adapter.(*adapter.OpenAI)
+	oa, ok := r.adapterOf(p).(*adapter.OpenAI)
 	if !ok {
 		return nil, errors.New("this provider type cannot list models")
 	}

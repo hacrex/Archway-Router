@@ -168,6 +168,8 @@ pre.snippet { background: var(--tint); padding: 14px 16px; border-radius: var(--
 .trow .n { color: var(--muted); }
 .tnote { margin: 3px 0 0 28px; min-height: 0; }
 .tnote:empty { display: none; }
+.tagsline { display: flex; gap: 6px; align-items: center; }
+.tagsline input { max-width: 260px; }
 .actions { margin-top: 14px; }
 
 .login { min-height: 100vh; display: grid; place-items: center; padding: 16px; background: var(--rail); }

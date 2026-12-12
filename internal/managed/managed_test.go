@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -84,7 +85,9 @@ func TestProviderAndComboLifecycleWithLiveReload(t *testing.T) {
 	if strings.Contains(string(raw), "gsk_abcdefgh1234") || strings.Contains(string(raw), "gsk_second5678") {
 		t.Fatal("plaintext key on disk")
 	}
-	if st, _ := os.Stat(filepath.Join(dir, "managed.json")); st.Mode().Perm() != 0o600 {
+	// os.Chmod on Windows only toggles the read-only attribute, so a 0600 write
+	// is reported back as 0666. The mode is only meaningful on Unix.
+	if st, _ := os.Stat(filepath.Join(dir, "managed.json")); runtime.GOOS != "windows" && st.Mode().Perm() != 0o600 {
 		t.Fatalf("managed.json perms %v", st.Mode().Perm())
 	}
 	v := m.View()

@@ -1,5 +1,6 @@
 // Package adapter turns a router request into an upstream HTTP call.
 // Phase 1 ships one adapter: OpenAI-compatible chat completions.
+// Phase B adds the Anthropic adapter and the Responses API path.
 package adapter
 
 import (
@@ -13,10 +14,20 @@ import (
 	"strings"
 )
 
+// Kind identifies the upstream API shape.
+type Kind string
+
+const (
+	KindOpenAI    Kind = "openai"    // POST /v1/chat/completions
+	KindAnthropic Kind = "anthropic" // POST /v1/messages
+	KindResponses Kind = "responses" // POST /v1/responses
+)
+
 type Request struct {
 	BaseURL string
 	Key     string
 	Body    []byte // already rewritten with the target model
+	Kind    Kind   // defaults to KindOpenAI
 }
 
 type Adapter interface {
@@ -33,6 +44,15 @@ func NewOpenAI() *OpenAI {
 }
 
 func (a *OpenAI) Do(ctx context.Context, r Request) (*http.Response, error) {
+	switch r.Kind {
+	case KindResponses:
+		return a.doResponses(ctx, r)
+	default:
+		return a.doChat(ctx, r)
+	}
+}
+
+func (a *OpenAI) doChat(ctx context.Context, r Request) (*http.Response, error) {
 	url := strings.TrimRight(r.BaseURL, "/") + "/chat/completions"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(r.Body))
 	if err != nil {
@@ -42,6 +62,45 @@ func (a *OpenAI) Do(ctx context.Context, r Request) (*http.Response, error) {
 	if r.Key != "" {
 		req.Header.Set("Authorization", "Bearer "+r.Key)
 	}
+	return a.Client.Do(req)
+}
+
+func (a *OpenAI) doResponses(ctx context.Context, r Request) (*http.Response, error) {
+	url := strings.TrimRight(r.BaseURL, "/") + "/responses"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(r.Body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if r.Key != "" {
+		req.Header.Set("Authorization", "Bearer "+r.Key)
+	}
+	return a.Client.Do(req)
+}
+
+// Anthropic forwards requests to a provider's native Anthropic endpoint
+// (POST /v1/messages). Tool calls and thinking blocks pass through without
+// OpenAI conversion.
+type Anthropic struct {
+	Client *http.Client
+}
+
+func NewAnthropic() *Anthropic {
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	return &Anthropic{Client: &http.Client{Transport: tr}}
+}
+
+func (a *Anthropic) Do(ctx context.Context, r Request) (*http.Response, error) {
+	url := strings.TrimRight(r.BaseURL, "/") + "/v1/messages"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(r.Body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if r.Key != "" {
+		req.Header.Set("x-api-key", r.Key)
+	}
+	req.Header.Set("anthropic-version", "2023-06-01")
 	return a.Client.Do(req)
 }
 
@@ -88,4 +147,14 @@ func (a *OpenAI) Models(ctx context.Context, baseURL, key string) ([]string, err
 	}
 	sort.Strings(ids)
 	return ids, nil
+}
+
+// NewAdapter creates an adapter for the given provider type.
+func NewAdapter(kind Kind) Adapter {
+	switch kind {
+	case KindAnthropic:
+		return NewAnthropic()
+	default:
+		return NewOpenAI()
+	}
 }

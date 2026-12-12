@@ -123,6 +123,15 @@ func selfUpdate(base, goos, goarch, exe string) (string, error) {
 			os.Remove(next)
 			return "", err
 		}
+		if err := os.Rename(next, exe); err != nil {
+			// Put the previous binary back, or the install is left with nothing to run.
+			if rerr := os.Rename(old, exe); rerr != nil {
+				return "", fmt.Errorf("replace failed (%v) and the previous binary could not be restored (%v); it is at %s", err, rerr, old)
+			}
+			os.Remove(next)
+			return "", err
+		}
+		return "updated", nil
 	}
 	if err := os.Rename(next, exe); err != nil {
 		os.Remove(next)

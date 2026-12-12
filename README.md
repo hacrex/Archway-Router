@@ -1,8 +1,9 @@
 # Archway
 
 A small OpenAI-compatible LLM gateway written in Go. This scaffold covers roadmap
-phases 1 and 2 from the architecture doc: the proxy core and the resilience layer.
-It is built for Hermes and other agents that live on free-tier providers.
+phases 1 and 2 (proxy core and resilience layer), with parts of phase 3 shipped:
+usage/cost logging, budgets, and the admin UI. It is built for Hermes and other
+agents that live on free-tier providers.
 
 ## What works
 
@@ -15,12 +16,15 @@ Phase 1, proxy core
 
 Phase 2, resilience
 - Combos: ordered target lists, addressed by the `model` field
-- Strategies: `priority` and `last-good`
+- Strategies: `priority`, `last-good`, `round-robin`, `weighted`, `cost-optimized`, `headroom`, `fast` (lowest rolling latency) and `coding` (prefers targets tagged `coding`)
 - Numbered provider keys (`key_envs`), key 1 first, next key when one cools down
 - Retries with backoff, per-provider RPM and concurrency limits (non-blocking: a full provider is skipped, not queued)
 - Circuit breaker per provider, with half-open probe
 - Model lockout for 5 minutes on upstream 404
 - `provider/model` works as an ad hoc one-target combo
+- Built-in auto combos: `auto` (most headroom first), `auto/cheap` (cheapest first), `auto/fast` (lowest latency) and `auto/coding` (coding models first)
+- Rate-limit header parsing (`x-ratelimit-*`), key cooldown until reset (documented below)
+- Daily quota per provider (requests + tokens, UTC reset)
 
 ## Usage, cost and quotas (phase 3, partial)
 
@@ -38,7 +42,7 @@ Phase 2, resilience
 - `archway stats [-since 24h]` prints requests, errors, tokens, cost and latency per
   target, plus today's quota use.
 - Not done: SQLite (the module proxy is blocked in this sandbox, so the log is still
-  JSON lines behind the `Store` interface) and reading provider rate-limit headers.
+  JSON lines behind the `Store` interface).
 
 ## Provider rate-limit headers
 
@@ -81,8 +85,9 @@ path gives you fallback, quotas and logging.
 
 Set `ARCHWAY_ADMIN_TOKEN` (16+ characters) and open `http://127.0.0.1:8787/admin/`.
 Without the token the UI is not served at all. Pages: Overview (with a setup checklist),
-Providers, Combos, Client keys (create and revoke), Requests, Playground, and Connect
-(copy-paste snippets for Hermes and Claude Code). It is a plain embedded page with no external assets, a strict
+Providers, Combos, Client keys (create and revoke), Requests, Playground, Connect
+(copy-paste snippets for Hermes and Claude Code), and Free tiers (documented free-tier
+limits next to your usage). It is a plain embedded page with no external assets, a strict
 Content-Security-Policy, and every call needs the token.
 
 ### What the UI shows you (v0.6)
@@ -127,16 +132,22 @@ Each combo has a strategy:
 | `weighted` | Share traffic by each target's `weight` (default 1). |
 | `cost-optimized` | Cheapest first, from the `pricing` table. A target with no price counts as free. |
 | `headroom` | Most requests left first, from the provider's rate-limit headers. |
+| `fast` | Lowest rolling request latency first; unmeasured targets keep their order. |
+| `coding` | Targets tagged `coding` (or with `code` in the model name) first. |
 
 Fallback always applies: a target that is locked out, over quota, circuit-open or failing is skipped whatever the strategy.
 
-Two built-in models need no setup: `auto` (headroom order) and `auto/cheap` (cheapest first). Both use every target that appears in your combos.
+Two built-in models need no setup: `auto` (headroom order) and `auto/cheap` (cheapest first).
+Two more: `auto/fast` (lowest rolling latency) and `auto/coding` (coding models first).
+All four use every target that appears in your combos.
 
 `aliases` in config.json map a name a client insists on to a combo. `*` matches any run of characters, exact names win, then the longest pattern:
 
 ```json
 "aliases": { "claude-opus-*": "smart", "claude-*haiku*": "fast" }
 ```
+
+Aliases can also be created, edited and removed on the Combos page of the admin UI; they are saved to `data/managed.json` and aliases defined in config.json stay read-only.
 
 A client key restricted to certain combos is checked against the name the client sent, so list the alias name too.
 
@@ -156,7 +167,9 @@ The full feature plan against Free Claude Code, OmniRoute, VansRouter and Manife
 "budget": { "daily_usd": 5, "monthly_usd": 50 }
 ```
 
-Spend comes from the request log and your `pricing` table, so only priced targets count and free tiers cost nothing. Once a cap is reached, requests get HTTP 402 `budget_exceeded` until 00:00 UTC (daily) or the 1st (monthly). The Overview page shows spend against each cap.
+Spend comes from the request log and your `pricing` table, so only priced targets count and free tiers cost nothing. Once a cap is reached, paid targets are skipped and a free (unpriced) target serves if one exists; otherwise requests get HTTP 402 `budget_exceeded` until 00:00 UTC (daily) or the 1st (monthly). The Overview page shows spend against each cap.
+
+You can also set caps per client key and per combo (`budget.keys` and `budget.combos` in config.json, or on the admin UI), each with its own daily and monthly limit. `warning_pct` (default 80) shows a warning banner on the Overview once a cap is that far spent.
 
 **Local servers.** The Providers page has a Detect local servers button. It looks for Ollama (11434), LM Studio (1234) and llama.cpp (8080) on this computer and offers to add them. `archway doctor` lists them too.
 
@@ -179,9 +192,11 @@ step in the `hermes` chain. Check model names against the DeepSeek docs, since
 they change. Response bodies pass through untouched, so fields like
 `reasoning_content` reach the client as sent.
 
-Not yet supported: DeepSeek's Anthropic-compatible endpoint
-(`/anthropic`) and accepting Anthropic-format requests from clients such as
-Claude Code. That is the Anthropic adapter planned for a later phase.
+Not yet supported: DeepSeek's Anthropic-compatible endpoint (`/anthropic`) called
+directly by the client. Instead, point the client at Archway and give DeepSeek
+`"type": "anthropic"` in config.json; Archway forwards `/v1/messages` natively so
+thinking blocks and tool calls pass through without conversion. See the Anthropic
+API section above for the Claude Code environment variables.
 
 ## Failure handling
 
@@ -226,13 +241,13 @@ Archway is one static binary with no runtime dependencies.
 **Linux and macOS**
 
 ```bash
-ARCHWAY_REPO=owner/archway sh install.sh --service
+ARCHWAY_REPO=owner/archway sh scripts/install.sh --service
 ```
 
 **Windows (PowerShell)**
 
 ```powershell
-$env:ARCHWAY_REPO = "owner/archway"; .\install.ps1 -Service
+$env:ARCHWAY_REPO = "owner/archway"; .\scripts\install.ps1 -Service
 ```
 
 Both download the release for your system, check its SHA-256 and refuse a mismatch, install the binary (`~/.local/bin` or `%LOCALAPPDATA%\Archway\bin`), run `archway setup`, and with the service flag start Archway at login. Use `--from-dir DIR` (`-FromDir`) to install from an archive you already have. `ARCHWAY_REPO` is the GitHub repository that publishes your releases.
@@ -241,11 +256,11 @@ Both download the release for your system, check its SHA-256 and refuse a mismat
 
 **Start at login.** `archway service install` registers a systemd user service on Linux, a launchd agent on macOS or a Task Scheduler task on Windows. `archway service status` and `archway service uninstall` do what they say and leave your config and data alone. On Linux, run `loginctl enable-linger $USER` to keep it running when you are logged out.
 
-**From source.** `make build` then `./archway setup`, or `make release VERSION=v0.9.0` to build every platform into `dist/` with checksums. Pushing a `v*` tag runs `.github/workflows/release.yml`, which tests, builds the archives and publishes a GitHub release and a multi-arch image on ghcr.io.
+**From source.** `make build` then `./archway setup`, or `make release VERSION=v0.9.0` to build every platform into `dist/` with checksums. A GitHub release workflow is not yet in this repo; add `.github/workflows/release.yml` to publish archives and a multi-arch image on ghcr.io when you set `ARCHWAY_REPO`.
 
 **Docker.** Set `"listen": "0.0.0.0:8787"` and `"data_dir": "/state"` in `config.json`, put provider keys in `.env`, then `docker compose up -d` and create a client key with `docker compose exec archway /archway keys create -name hermes -config /config.json`. The image is distroless and runs as a non-root user.
 
-**Tested and untested.** Setup, the env file, config lookup, the Linux install script (including a tampered checksum) and the generated service files are tested. Starting the service itself, the PowerShell script, the macOS and Windows binaries, the release workflow and the Docker image have not been run, because the build sandbox has no systemd, macOS, Windows, GitHub Actions or Docker daemon.
+**Tested and untested.** Setup, the env file, config lookup, the generated service files and all Go unit tests are tested with `go test -race`. Starting the service itself (systemd, launchd, Task Scheduler), the PowerShell install script, the macOS and Windows binaries, the release workflow and the Docker image have not been run, because the build sandbox has no systemd, macOS, Windows, GitHub Actions or Docker daemon.
 
 ## Safe defaults
 
@@ -258,16 +273,21 @@ Both download the release for your system, check its SHA-256 and refuse a mismat
 ## Layout
 
 ```
-cmd/archway        CLI: serve, check, keys
+cmd/archway        CLI: serve, check, keys create|list|revoke, doctor, launch,
+                   ping, stats, update, service, setup, version
 internal/config      JSON config, validation, env key resolution
 internal/auth        client keys (hashed)
-internal/adapter     Adapter interface + OpenAI-compatible implementation
-internal/router      combos, strategies, breaker, key pool, limiter, dispatch
-internal/api         HTTP handlers, SSE copy
-internal/store       Store interface + JSONL request log
+internal/adapter     Adapter interface + OpenAI-compatible, Anthropic and Responses
+internal/router      combos, strategies, breaker, key pool, limiter, dispatch,
+                     auto combos, latency tracker
+internal/api         HTTP handlers: chat/completions, responses, messages,
+                     count_tokens, models, usage tap
+internal/store       Store interface + JSONL request log, summaries, hourly series
 internal/anthropic   Anthropic Messages <-> OpenAI translation (incl. streaming)
 internal/admin       dashboard (embedded web/) and admin JSON API
 internal/managed     UI-managed providers and combos, AES-GCM key vault, presets
+internal/budget      daily/monthly USD caps, per-key and per-combo caps, warnings
+internal/discover    detects Ollama, LM Studio and llama.cpp on this computer
 ```
 
 ## Honest limits of this scaffold
@@ -276,12 +296,10 @@ internal/managed     UI-managed providers and combos, AES-GCM key vault, presets
   so there is no SQLite and no YAML. `store.Store` is the seam: add a
   `modernc.org/sqlite` implementation (pure Go, no cgo) and swap it in `main.go`.
   Config is JSON for the same reason; YAML is a small change in `config.Load`.
-- No token counts or cost in the log yet (phase 3). Streaming makes this need
-  usage parsing of the final SSE chunk.
 - Breaker, cooldown and lockout state is in memory and resets on restart.
-- Inbound formats: OpenAI chat completions and Anthropic Messages. The OpenAI
-  Responses API, Gemini format, provider-side Anthropic/Gemini adapters, UI editing of
-  providers, and bots are later phases.
+- Inbound formats: OpenAI chat completions, OpenAI Responses API, and Anthropic
+  Messages. Gemini format, provider-side Anthropic/Gemini adapters, and bots are
+  later phases.
 - If an upstream stream dies after the first byte, the router cannot switch
   targets. It sends a final SSE error event and ends the stream.
 

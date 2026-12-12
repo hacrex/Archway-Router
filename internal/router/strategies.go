@@ -10,7 +10,7 @@ import (
 )
 
 // StrategyNames lists every strategy a combo can use.
-var StrategyNames = []string{"priority", "last-good", "round-robin", "weighted", "cost-optimized", "headroom"}
+var StrategyNames = []string{"priority", "last-good", "round-robin", "weighted", "cost-optimized", "headroom", "fast", "coding"}
 
 func sameTarget(a, b config.Target) bool { return a.Provider == b.Provider && a.Model == b.Model }
 
@@ -166,6 +166,10 @@ func (r *Router) newStrategy(name string, old Strategy, pricing map[string]confi
 		return CostOptimized{Price: pricing}
 	case "headroom":
 		return Headroom{Rem: r.headroomOf}
+	case "fast":
+		return Fast{Lat: r.latencyOf}
+	case "coding":
+		return Coding{Is: r.isCoding}
 	}
 	return Priority{}
 }
@@ -198,7 +202,9 @@ func matchAlias(pat, name string) bool { ok, _ := path.Match(pat, name); return 
 // autoCombo builds "auto" (most headroom first) and "auto/cheap" (cheapest
 // first) from every target that any configured combo uses. Caller holds r.mu.
 func (r *Router) autoCombo(name string) (*Combo, bool) {
-	if name != "auto" && name != "auto/cheap" {
+	switch name {
+	case "auto", "auto/cheap", "auto/fast", "auto/coding":
+	default:
 		return nil, false
 	}
 	names := make([]string, 0, len(r.combos))
@@ -219,8 +225,13 @@ func (r *Router) autoCombo(name string) (*Combo, bool) {
 	if len(ts) == 0 {
 		return nil, false
 	}
-	if name == "auto/cheap" {
+	switch name {
+	case "auto/cheap":
 		return &Combo{Name: name, StrategyName: "cost-optimized", Targets: ts, Strategy: CostOptimized{Price: r.pricing}}, true
+	case "auto/fast":
+		return &Combo{Name: name, StrategyName: "fast", Targets: ts, Strategy: Fast{Lat: r.latencyOf}}, true
+	case "auto/coding":
+		return &Combo{Name: name, StrategyName: "coding", Targets: ts, Strategy: Coding{Is: r.isCoding}}, true
 	}
 	return &Combo{Name: name, StrategyName: "headroom", Targets: ts, Strategy: Headroom{Rem: r.headroomOf}}, true
 }
