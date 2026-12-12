@@ -7,6 +7,8 @@ on:
 permissions:
   contents: write
   packages: write
+  # Required for OIDC identity in provenance/attestation.
+  id-token: write
 
 jobs:
   build:
@@ -30,10 +32,17 @@ jobs:
           name: ${{ github.ref_name }}
           files: dist/*
           generate_release_notes: true
+      - name: sign release artifacts
+        uses: sigstore/gh-action-sign@v2
+        with:
+          inputs: ./dist/*
 
   docker:
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -51,3 +60,5 @@ jobs:
           tags: ghcr.io/${{ github.repository }}:${{ needs.build.outputs.version }},ghcr.io/${{ github.repository }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          provenance: true
+          sbom: true
