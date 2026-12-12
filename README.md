@@ -61,6 +61,36 @@ Providers that send no such headers behave exactly as before (daily limits you c
 and 429 handling still apply). Header names vary between providers, so check Headroom
 after your first request to each one.
 
+## Reasoning effort
+
+Each target can carry a `reasoning_effort` (off, low, medium, high). The router passes it
+to models that support it (for example OpenAI's `reasoning_effort` parameter). Empty means
+the provider default applies. Set it per target in config.json or in the UI combo editor.
+
+## Token trimming
+
+Set `trim_tokens` per combo to cap estimated input tokens. When a request exceeds it and
+the client does not send `X-Archway-Bypass-Trimming: 1`, older messages are dropped until
+it fits, keeping the system message and the last message. Off by default (0).
+
+## Embeddings
+
+`POST /v1/embeddings` proxies to the provider with only the model rewritten, so embedding
+models work through the same combos, strategies and fallbacks as chat completions.
+
+## Gemini
+
+Set a provider `"type": "gemini"` in config.json. Archway translates OpenAI chat bodies to
+Gemini's `generateContent` endpoint and converts answers back to the OpenAI chat shape, so
+Gemini models can sit in any combo alongside OpenAI-compatible providers.
+
+## Opt-in request body logs
+
+Off by default. Set `"body_logs": {"enabled": true}` to store redacted request bodies in
+`data/bodies.jsonl`, linked to request log records by `body_id`. Bodies whose keys look
+like secrets are redacted when `redact_keys` is on. Retrieve a stored body with
+`GET /admin/api/bodies/{id}`. Retention (`max_days`) and size (`max_bytes`) are configurable.
+
 ## Anthropic API (Claude Code and friends)
 
 `POST /v1/messages` and `/v1/messages/count_tokens` accept the Anthropic format and
@@ -297,9 +327,9 @@ internal/discover    detects Ollama, LM Studio and llama.cpp on this computer
   `modernc.org/sqlite` implementation (pure Go, no cgo) and swap it in `main.go`.
   Config is JSON for the same reason; YAML is a small change in `config.Load`.
 - Breaker, cooldown and lockout state is in memory and resets on restart.
-- Inbound formats: OpenAI chat completions, OpenAI Responses API, and Anthropic
-  Messages. Gemini format, provider-side Anthropic/Gemini adapters, and bots are
-  later phases.
+- Inbound formats: OpenAI chat completions, OpenAI Responses API, Anthropic Messages,
+  and Gemini `generateContent`. Images/audio passthrough and provider-side Anthropic
+  adapters are later phases.
 - If an upstream stream dies after the first byte, the router cannot switch
   targets. It sends a final SSE error event and ends the stream.
 

@@ -19,13 +19,18 @@ type Target struct {
 	// Target stays comparable (it is used as a map key), so tags are a plain
 	// string. The coding strategy and the auto/coding combo read them.
 	Tags string `json:"tags,omitempty"`
+	// ReasoningEffort is the effort level passed to models that support it
+	// (off, low, medium, high). Empty means not set and the provider default
+	// applies. Only meaningful for providers that accept a reasoning_effort
+	// parameter.
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 }
 
 func (t Target) String() string { return t.Provider + "/" + t.Model }
 
 type Provider struct {
 	Name          string   `json:"name"`
-	Type          string   `json:"type"` // only "openai" in phases 1 and 2
+	Type          string   `json:"type"` // openai, anthropic or gemini
 	BaseURL       string   `json:"base_url"`
 	KeyEnvs       []string `json:"key_envs"` // env var names, tried in order (key 1, key 2, ...)
 	RPM           int      `json:"rpm"`      // 0 = unlimited
@@ -66,6 +71,11 @@ type Combo struct {
 	Name     string   `json:"name"`
 	Strategy string   `json:"strategy"` // priority, last-good, round-robin, weighted, cost-optimized or headroom
 	Targets  []Target `json:"targets"`
+	// TrimTokens is the maximum estimated input tokens per request on this
+	// combo. 0 means no trimming. When set and the client does not send the
+	// bypass header, requests estimated to exceed it have older messages
+	// dropped before being sent upstream.
+	TrimTokens int `json:"trim_tokens,omitempty"`
 }
 
 func validStrategy(s string) bool {
@@ -120,6 +130,18 @@ type Config struct {
 	// (stream_options.include_usage) so tokens can be counted. Set this if a
 	// provider rejects that option.
 	DisableStreamUsage bool `json:"disable_stream_usage"`
+	// BodyLogs, when enabled, stores redacted request bodies for a limited time
+	// so they can be inspected through the admin API. Off by default because
+	// bodies can contain secrets and message content.
+	BodyLogs BodyLogConfig `json:"body_logs"`
+}
+
+// BodyLogConfig controls opt-in request body logging.
+type BodyLogConfig struct {
+	Enabled    bool  `json:"enabled"`     // whether to store request bodies
+	MaxDays    int   `json:"max_days"`    // how many days to keep bodies (0 = 7 days)
+	MaxBytes   int64 `json:"max_bytes"`   // max body size to store (0 = 1 MiB)
+	RedactKeys bool  `json:"redact_keys"` // redact values whose keys look like secrets
 }
 
 func Load(path string) (*Config, error) {
@@ -159,6 +181,12 @@ func (c *Config) ApplyDefaults() {
 	if c.Budget.WarningPct == 0 {
 		c.Budget.WarningPct = 80
 	}
+	if c.BodyLogs.MaxDays == 0 {
+		c.BodyLogs.MaxDays = 7
+	}
+	if c.BodyLogs.MaxBytes == 0 {
+		c.BodyLogs.MaxBytes = 1 << 20
+	}
 	for i := range c.Providers {
 		if c.Providers[i].Type == "" {
 			c.Providers[i].Type = "openai"
@@ -181,7 +209,7 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate provider %q", p.Name)
 		}
 		provs[p.Name] = true
-		if p.Type != "openai" && p.Type != "anthropic" {
+		if p.Type != "openai" && p.Type != "anthropic" && p.Type != "gemini" {
 			return fmt.Errorf("config: provider %q: unsupported type %q", p.Name, p.Type)
 		}
 		if !strings.HasPrefix(p.BaseURL, "http://") && !strings.HasPrefix(p.BaseURL, "https://") {
@@ -233,9 +261,15 @@ func (c *Config) Validate() error {
 		if len(cb.Targets) == 0 {
 			return fmt.Errorf("config: combo %q has no targets", cb.Name)
 		}
+		if cb.TrimTokens < 0 {
+			return fmt.Errorf("config: combo %q: trim_tokens cannot be negative", cb.Name)
+		}
 		for _, t := range cb.Targets {
 			if !provs[t.Provider] || t.Model == "" || t.Weight < 0 {
 				return fmt.Errorf("config: combo %q: bad target %s", cb.Name, t)
+			}
+			if t.ReasoningEffort != "" && t.ReasoningEffort != "off" && t.ReasoningEffort != "low" && t.ReasoningEffort != "medium" && t.ReasoningEffort != "high" {
+				return fmt.Errorf("config: combo %q: bad reasoning_effort %q on target %s", cb.Name, t.ReasoningEffort, t)
 			}
 		}
 	}

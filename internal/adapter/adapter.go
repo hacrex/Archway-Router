@@ -18,9 +18,11 @@ import (
 type Kind string
 
 const (
-	KindOpenAI    Kind = "openai"    // POST /v1/chat/completions
-	KindAnthropic Kind = "anthropic" // POST /v1/messages
-	KindResponses Kind = "responses" // POST /v1/responses
+	KindOpenAI     Kind = "openai"     // POST /v1/chat/completions
+	KindAnthropic  Kind = "anthropic"  // POST /v1/messages
+	KindResponses  Kind = "responses"  // POST /v1/responses
+	KindEmbeddings Kind = "embeddings" // POST /v1/embeddings
+	KindGemini     Kind = "gemini"     // POST /v1beta/models/{model}:generateContent
 )
 
 type Request struct {
@@ -28,6 +30,9 @@ type Request struct {
 	Key     string
 	Body    []byte // already rewritten with the target model
 	Kind    Kind   // defaults to KindOpenAI
+	// ReasoningEffort is the effort level (off, low, medium, high) to pass to
+	// models that support it. Empty means not set.
+	ReasoningEffort string `json:"-"`
 }
 
 type Adapter interface {
@@ -47,6 +52,8 @@ func (a *OpenAI) Do(ctx context.Context, r Request) (*http.Response, error) {
 	switch r.Kind {
 	case KindResponses:
 		return a.doResponses(ctx, r)
+	case KindEmbeddings:
+		return a.doEmbeddings(ctx, r)
 	default:
 		return a.doChat(ctx, r)
 	}
@@ -54,6 +61,38 @@ func (a *OpenAI) Do(ctx context.Context, r Request) (*http.Response, error) {
 
 func (a *OpenAI) doChat(ctx context.Context, r Request) (*http.Response, error) {
 	url := strings.TrimRight(r.BaseURL, "/") + "/chat/completions"
+	body := r.Body
+	if r.ReasoningEffort != "" {
+		var err error
+		body, err = setReasoningEffort(body, r.ReasoningEffort)
+		if err != nil {
+			return nil, err
+		}
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if r.Key != "" {
+		req.Header.Set("Authorization", "Bearer "+r.Key)
+	}
+	return a.Client.Do(req)
+}
+
+// setReasoningEffort injects a reasoning_effort value into a JSON chat body.
+// It preserves all other fields.
+func setReasoningEffort(body []byte, effort string) ([]byte, error) {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return nil, fmt.Errorf("invalid JSON body: %w", err)
+	}
+	m["reasoning_effort"] = json.RawMessage(`"` + effort + `"`)
+	return json.Marshal(m)
+}
+
+func (a *OpenAI) doResponses(ctx context.Context, r Request) (*http.Response, error) {
+	url := strings.TrimRight(r.BaseURL, "/") + "/responses"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(r.Body))
 	if err != nil {
 		return nil, err
@@ -65,8 +104,8 @@ func (a *OpenAI) doChat(ctx context.Context, r Request) (*http.Response, error) 
 	return a.Client.Do(req)
 }
 
-func (a *OpenAI) doResponses(ctx context.Context, r Request) (*http.Response, error) {
-	url := strings.TrimRight(r.BaseURL, "/") + "/responses"
+func (a *OpenAI) doEmbeddings(ctx context.Context, r Request) (*http.Response, error) {
+	url := strings.TrimRight(r.BaseURL, "/") + "/embeddings"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(r.Body))
 	if err != nil {
 		return nil, err
@@ -154,6 +193,8 @@ func NewAdapter(kind Kind) Adapter {
 	switch kind {
 	case KindAnthropic:
 		return NewAnthropic()
+	case KindGemini:
+		return NewGemini()
 	default:
 		return NewOpenAI()
 	}

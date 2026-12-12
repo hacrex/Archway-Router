@@ -434,7 +434,7 @@ pages.combos = async () => {
   const srcByName = Object.fromEntries(cfg.combos.map((c) => [c.name, c.source]));
   const editor = h("div");
 
-  const draftFrom = (c, copy) => ({ name: c ? (copy ? c.name + "-copy" : c.name) : "", editing: !!c && !copy, strategy: c ? c.strategy : "priority", targets: c ? c.targets.map((t) => ({ provider: t.provider, model: t.model, weight: t.weight || 0, tags: t.tags || "" })) : [{ provider: cfg.providers.length ? cfg.providers[0].name : "", model: "" }] });
+  const draftFrom = (c, copy) => ({ name: c ? (copy ? c.name + "-copy" : c.name) : "", editing: !!c && !copy, strategy: c ? c.strategy : "priority", targets: c ? c.targets.map((t) => ({ provider: t.provider, model: t.model, weight: t.weight || 0, tags: t.tags || "", reasoning_effort: t.reasoning_effort || "" })) : [{ provider: cfg.providers.length ? cfg.providers[0].name : "", model: "" }] });
   if (!comboDraft) comboDraft = draftFrom(null);
 
   const drawEditor = () => {
@@ -493,8 +493,17 @@ pages.combos = async () => {
       // input they could only be set in config.json, so UI combos lost them.
       const tags = h("input", { class: "tags", "aria-label": "Tags for target " + (i + 1), placeholder: "tags, for example: coding", value: t.tags || "", autocomplete: "off", spellcheck: "false" });
       tags.addEventListener("input", () => { t.tags = tags.value; });
+      // Reasoning effort is passed to models that support it (for example
+      // OpenAI's reasoning models). Empty means the provider default applies.
+      const effort = h("select", { class: "effort", "aria-label": "Reasoning effort for target " + (i + 1) },
+        h("option", { value: "" }, "off (provider default)"),
+        h("option", { value: "low" }, "low"),
+        h("option", { value: "medium" }, "medium"),
+        h("option", { value: "high" }, "high"));
+      effort.value = t.reasoning_effort || "";
+      effort.addEventListener("change", () => { t.reasoning_effort = effort.value; });
       return h("div", { class: "target-edit" },
-        h("div", { class: "trow" + (weight ? " weighted" : "") }, h("span", { class: "n" }, i + 1), ps, model, weight, testBtn,
+        h("div", { class: "trow" + (weight ? " weighted" : "") }, h("span", { class: "n" }, i + 1), ps, model, weight, effort, testBtn,
           h("button", { class: "btn", type: "button", "aria-label": "Move target " + (i + 1) + " up", onclick: () => move(i, -1) }, "↑"),
           h("button", { class: "btn", type: "button", "aria-label": "Move target " + (i + 1) + " down", onclick: () => move(i, 1) }, "↓"),
           h("button", { class: "btn danger", type: "button", "aria-label": "Remove target " + (i + 1), onclick: () => { d.targets.splice(i, 1); drawEditor(); } }, "×")),
@@ -503,7 +512,7 @@ pages.combos = async () => {
     editor.replaceChildren(h("form", { class: "card", id: "cform", onsubmit: async (e) => {
       e.preventDefault();
       try {
-        await api("combos/" + encodeURIComponent(d.name.trim()), { method: "PUT", body: { strategy: d.strategy, targets: d.targets.map((t) => ({ provider: t.provider, model: t.model.trim(), weight: d.strategy === "weighted" ? (t.weight || 1) : 0, tags: (t.tags || "").trim() })) } });
+        await api("combos/" + encodeURIComponent(d.name.trim()), { method: "PUT", body: { strategy: d.strategy, targets: d.targets.map((t) => ({ provider: t.provider, model: t.model.trim(), weight: d.strategy === "weighted" ? (t.weight || 1) : 0, tags: (t.tags || "").trim(), reasoning_effort: (t.reasoning_effort || "").trim() })) } });
         toast("Combo saved"); comboDraft = null; route();
       } catch (ex) { err.textContent = ex.message; }
     } },

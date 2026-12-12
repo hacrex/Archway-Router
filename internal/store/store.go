@@ -28,6 +28,9 @@ type Record struct {
 	// Trail is set when more than one target was considered, e.g.
 	// ["groq/m: upstream 500", "deepseek/m: ok"].
 	Trail []string `json:"trail,omitempty"`
+	// BodyID links this record to a stored request body in the body log.
+	// Empty when body logging is off for this request.
+	BodyID string `json:"body_id,omitempty"`
 }
 
 type Store interface {

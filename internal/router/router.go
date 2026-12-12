@@ -58,6 +58,9 @@ type Combo struct {
 	StrategyName string
 	Targets      []config.Target
 	Strategy     Strategy
+	// TrimTokens is the maximum estimated input tokens per request on this
+	// combo. 0 means no trimming.
+	TrimTokens int
 }
 
 // Outcome is the winning upstream response. Close the body when done.
@@ -128,6 +131,8 @@ func (r *Router) Reload(cfg *config.Config) {
 		kind := adapter.KindOpenAI
 		if p.Type == "anthropic" {
 			kind = adapter.KindAnthropic
+		} else if p.Type == "gemini" {
+			kind = adapter.KindGemini
 		}
 		np := &Provider{Name: p.Name, BaseURL: p.BaseURL, Kind: kind}
 		if old := r.providers[p.Name]; old != nil {
@@ -155,7 +160,7 @@ func (r *Router) Reload(cfg *config.Config) {
 			prev = old.Strategy
 		}
 		s := r.newStrategy(c.Strategy, prev, cfg.Pricing)
-		combos[c.Name] = &Combo{Name: c.Name, StrategyName: c.Strategy, Targets: c.Targets, Strategy: s}
+		combos[c.Name] = &Combo{Name: c.Name, StrategyName: c.Strategy, Targets: c.Targets, Strategy: s, TrimTokens: c.TrimTokens}
 	}
 	r.providers, r.combos = provs, combos
 	r.retries = cfg.Retries
@@ -268,6 +273,17 @@ func (r *Router) AcceptsKind(name string, kind adapter.Kind) bool {
 		}
 	}
 	return false
+}
+
+// TrimTokens returns the configured max estimated input tokens for the named
+// combo, and whether trimming is enabled.
+func (r *Router) TrimTokens(name string) (int, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if c, ok := r.combos[name]; ok && c.TrimTokens > 0 {
+		return c.TrimTokens, true
+	}
+	return 0, false
 }
 
 // TargetKind reports which API shape the provider serving a target speaks, so
@@ -393,7 +409,7 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 			return nil, err
 		}
 		start := r.now()
-		out, err := r.tryTarget(ctx, p, t, b, kind)
+		out, err := r.tryTarget(ctx, p, t, b, kind, t.ReasoningEffort)
 		if err == nil {
 			combo.Strategy.Success(t)
 			r.lats.record(t, r.now().Sub(start))
@@ -408,7 +424,7 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	return nil, &AllFailedError{Reasons: reasons}
 }
 
-func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind) (*Outcome, error) {
+func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind, reasoningEffort string) (*Outcome, error) {
 	retries, ttfb := r.settings()
 	attempts := p.Keys.Len() + retries
 	if attempts < 1 {
@@ -433,7 +449,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			r.breaker.Neutral(p.Name)
 			return nil, err
 		}
-		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, kind)
+		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, kind, reasoningEffort)
 		if err != nil {
 			release()
 			if ctx.Err() != nil {
@@ -500,10 +516,10 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 // attempt performs one upstream call. For 2xx it waits for the first body
 // byte (bounded by the first-byte timeout) so a dead stream can still fall
 // back. The returned cancel must be called when the body is finished.
-func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb time.Duration, kind adapter.Kind) (*http.Response, context.CancelFunc, error) {
+func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb time.Duration, kind adapter.Kind, reasoningEffort string) (*http.Response, context.CancelFunc, error) {
 	actx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(ttfb, cancel)
-	resp, err := r.adapterOf(p).Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind})
+	resp, err := r.adapterOf(p).Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind, ReasoningEffort: reasoningEffort})
 	if err != nil {
 		timer.Stop()
 		cancel()

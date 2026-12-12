@@ -25,12 +25,36 @@ type Server struct {
 	Router *router.Router
 	Keys   *auth.Keys
 	Store  store.Store
-	Log    *slog.Logger
+	// Bodies is the opt-in body log. Nil when body logging is disabled.
+	Bodies *store.BodyStore
+	// BodyLogsRedactKeys redacts values whose keys look like secrets before
+	// storing. Set from config.BodyLogs.RedactKeys.
+	BodyLogsRedactKeys bool
+	// BodyLogsMaxBytes caps the stored body size. Set from
+	// config.BodyLogs.MaxBytes.
+	BodyLogsMaxBytes int64
+	Log              *slog.Logger
 	// StreamUsage injects stream_options.include_usage on streamed requests so
 	// tokens can be counted. Clients then receive one extra final usage chunk.
 	StreamUsage bool
 	// Budget, when set, refuses requests (HTTP 402) once a spending cap is reached.
 	Budget *budget.Guard
+}
+
+// logBody stores a redacted copy of the request body when body logging is
+// enabled, and returns the body ID to link to the request log record.
+func (s *Server) logBody(keyID, combo string, body []byte) string {
+	if s.Bodies == nil {
+		return ""
+	}
+	bodyToLog := body
+	if s.BodyLogsRedactKeys {
+		bodyToLog = store.RedactKeys(bodyToLog)
+	}
+	if s.BodyLogsMaxBytes > 0 && int64(len(bodyToLog)) > s.BodyLogsMaxBytes {
+		bodyToLog = bodyToLog[:s.BodyLogsMaxBytes]
+	}
+	return s.Bodies.Log(keyID, combo, "", bodyToLog, s.BodyLogsMaxBytes)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -41,6 +65,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/models", s.withAuth(s.models))
 	mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.chat))
 	mux.HandleFunc("POST /v1/responses", s.withAuth(s.responses))
+	mux.HandleFunc("POST /v1/embeddings", s.withAuth(s.embeddings))
 	mux.HandleFunc("POST /v1/messages", s.withAuth(s.messages))
 	mux.HandleFunc("POST /v1/messages/count_tokens", s.withAuth(s.countTokens))
 	return mux
@@ -141,6 +166,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 
 	// Only metadata is logged: never headers, keys or message content.
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model, Stream: probe.Stream}
+	rec.BodyID = s.logBody(k.ID, probe.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
 		if err := s.Store.LogRequest(rec); err != nil {
@@ -156,6 +182,19 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	}
 	if msg := s.budgetWarning(); msg != "" {
 		w.Header().Set("X-Archway-Budget-Warning", msg)
+	}
+	// Token trimming: drop older messages when the combo has a trim_tokens cap
+	// and the client did not send the bypass header. Trimmed before stream
+	// options are added so the usage request lands on the reduced body.
+	if maxTokens, ok := s.Router.TrimTokens(probe.Model); ok && r.Header.Get(bypassTrimHeader) == "" {
+		if estimateTokens(raw) > maxTokens {
+			trimmed, err := trimOpenAI(raw, maxTokens)
+			if err == nil {
+				raw = trimmed
+			} else {
+				s.Log.Warn("token trimming failed", "err", err)
+			}
+		}
 	}
 	if probe.Stream && s.StreamUsage {
 		raw = withStreamUsage(raw)
@@ -250,6 +289,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 		return
 	}
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model, Stream: probe.Stream}
+	rec.BodyID = s.logBody(k.ID, probe.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
 		if err := s.Store.LogRequest(rec); err != nil {
@@ -326,6 +366,85 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 				f.Flush()
 			}
 		}
+	}
+}
+
+// embeddings serves the OpenAI embeddings API (/v1/embeddings). The body
+// passes through to the provider with only the model rewritten.
+func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	start := time.Now()
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
+	if err != nil {
+		writeErr(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request body too large or unreadable")
+		return
+	}
+	var probe struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(raw, &probe); err != nil || probe.Model == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "body must be JSON with a model field")
+		return
+	}
+	if !k.Allows(probe.Model) {
+		writeErr(w, http.StatusForbidden, "permission_denied", "this key may not use that model")
+		return
+	}
+	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model}
+	rec.BodyID = s.logBody(k.ID, probe.Model, raw)
+	defer func() {
+		rec.LatencyMS = time.Since(start).Milliseconds()
+		if err := s.Store.LogRequest(rec); err != nil {
+			s.Log.Error("request log write failed", "err", err)
+		}
+	}()
+	blocked, skipPriced := s.budgetPlan(k, probe.Model)
+	if blocked != "" {
+		rec.Status, rec.Err = http.StatusPaymentRequired, blocked
+		writeErr(w, rec.Status, "budget_exceeded", blocked)
+		return
+	}
+	if msg := s.budgetWarning(); msg != "" {
+		w.Header().Set("X-Archway-Budget-Warning", msg)
+	}
+	pl := router.Payload{Kind: adapter.KindEmbeddings, Body: raw, SkipPriced: skipPriced}
+	out, err := s.Router.DispatchPayload(r.Context(), probe.Model, pl)
+	if err != nil {
+		var af *router.AllFailedError
+		switch {
+		case errors.Is(err, router.ErrNoCombo):
+			rec.Status = http.StatusNotFound
+			writeErr(w, rec.Status, "model_not_found", err.Error())
+		case errors.Is(err, context.Canceled):
+			rec.Status = 499
+		case errors.As(err, &af):
+			rec.Status = http.StatusServiceUnavailable
+			writeErr(w, rec.Status, "upstream_unavailable", err.Error())
+		default:
+			rec.Status = http.StatusBadRequest
+			writeErr(w, rec.Status, "invalid_request_error", err.Error())
+		}
+		rec.Err = err.Error()
+		if af != nil {
+			rec.Trail = af.Reasons
+		}
+		return
+	}
+	defer out.Resp.Body.Close()
+	rec.Target = out.Target.String()
+	rec.Status = out.Resp.StatusCode
+	if len(out.Trail) > 1 {
+		rec.Trail = out.Trail
+	}
+	h := w.Header()
+	for _, name := range []string{"Content-Type", "Cache-Control"} {
+		if v := out.Resp.Header.Get(name); v != "" {
+			h.Set(name, v)
+		}
+	}
+	h.Set("X-Archway-Target", rec.Target)
+	w.WriteHeader(out.Resp.StatusCode)
+	if _, err := io.Copy(w, out.Resp.Body); err != nil && r.Context().Err() == nil {
+		rec.Err = "stream interrupted: " + err.Error()
 	}
 }
 

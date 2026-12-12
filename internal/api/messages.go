@@ -43,6 +43,19 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		writeAnthropicErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	// Token trimming for OpenAI targets: drop older messages when the combo
+	// has a trim_tokens cap and the client didn't send the bypass header.
+	if oai != nil && !acceptsAnthropic {
+		if maxTokens, ok := s.Router.TrimTokens(req.Model); ok && r.Header.Get(bypassTrimHeader) == "" {
+			if estimateTokens(oai) > maxTokens {
+				if trimmed, err := trimOpenAI(oai, maxTokens); err == nil {
+					oai = trimmed
+				} else {
+					s.Log.Warn("token trimming failed", "err", err)
+				}
+			}
+		}
+	}
 	pl := router.Payload{Kind: adapter.KindOpenAI, Body: oai}
 	if acceptsAnthropic {
 		pl.Anthropic = raw
@@ -53,6 +66,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	}
 
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: req.Model, Stream: req.Stream}
+	rec.BodyID = s.logBody(k.ID, req.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
 		if err := s.Store.LogRequest(rec); err != nil {

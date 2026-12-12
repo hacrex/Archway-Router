@@ -50,13 +50,13 @@ docs, replies). Keep replies short and honest about what was not tested.
 
 | Package | Role |
 | --- | --- |
-| config | config.json: providers, combos (strategy, target weight, tags), pricing, aliases, budget, breaker. Validation. |
+| config | config.json: providers, combos (strategy, target weight, tags, reasoning_effort, trim_tokens), pricing, aliases, budget, body_logs, breaker. Validation. |
 | router | Dispatch, fallback, key pools with cooldown, limiter, breaker, model lockout, daily quota, rate-limit header tracking, provider health state, strategies (priority, last-good, round-robin, weighted, cost-optimized, headroom, fast, coding), auto/auto/cheap/auto/fast/auto/coding, aliases (glob). Reload hot-swaps config and keeps state. |
-| adapter | OpenAI-compatible upstream plus native Anthropic (/v1/messages) and Responses (/v1/responses) adapters, plus /models listing. |
+| adapter | OpenAI-compatible upstream plus native Anthropic (/v1/messages), Responses (/v1/responses), Embeddings (/v1/embeddings), Gemini (generateContent) adapters, plus /models listing. |
 | anthropic | Anthropic Messages to OpenAI translation and back, streaming converter. |
-| api | /v1/chat/completions, /v1/responses, /v1/messages, count_tokens, /v1/models, /healthz, client-key auth, usage tap, budget check (HTTP 402). |
+| api | /v1/chat/completions, /v1/responses, /v1/embeddings, /v1/messages, count_tokens, /v1/models, /healthz, client-key auth, usage tap, budget check (HTTP 402), token trimming, opt-in body logging. |
 | auth | Client keys file, create, list, revoke. |
-| store | JSONL request log, summaries, hourly series, per-key usage, error classes (ok, client, provider). |
+| store | JSONL request log, summaries, hourly series, per-key usage, error classes (ok, client, provider). Optional body log (data/bodies.jsonl) linked by body_id. |
 | managed | UI-managed providers and combos in data/managed.json, encrypted keys, presets, aliases, budget overlay. |
 | admin | Admin API and embedded UI in admin/web (index.html, style.css, app.js). |
 | budget | Daily and monthly USD cap computed from the log, per-key and per-combo caps, warning share. |
@@ -85,8 +85,9 @@ Requests page refreshes its list only, so filters keep focus.
 
 Done and tested (Go tests with -race, plus browser checks with Playwright
 against fake providers): everything listed in section 4 up to and including P0-5
-(Anthropic adapter, Responses API, UI aliases, per-key/combo budgets, auto/fast,
-auto/coding, free-tier tracker backend).
+and Phase C (Anthropic adapter, Responses API, UI aliases, per-key/combo budgets,
+auto/fast, auto/coding, free-tier tracker backend, reasoning effort, token
+trimming, embeddings passthrough, Gemini generateContent, opt-in body logs).
 
 Written but not run anywhere: starting a real systemd, launchd or Task Scheduler
 service; install.ps1; GitHub Actions (none exist yet); the Docker image build;
@@ -99,15 +100,10 @@ run.
 
 1. Free-tier tracker nav link — the page exists (internal/admin/web/app.js,
    pages.freetiers) but is not linked from the nav.
-2. One-click client setup on Connect page — buttons that emit env vars or a
-   config snippet for Claude Code, Codex, Hermes, Cline.
-3. Missing tests — per-key/combo budget caps, fast/coding ordering,
-   alias CRUD API, admin auth, SQLite-free rotation.
-4. Phase C depth items (pick any order): reasoning effort per combo/target,
-   token trimming, embeddings/images/audio passthrough, Gemini generateContent,
-   opt-in request body logs.
-5. D1 SQLite store — on a machine with module access.
-6. Phase E distribution — code signing, Homebrew/Scoop/.deb, real Docker and
+2. Missing tests — any remaining gaps in Phase C coverage, plus rotation for
+   the body log.
+3. D1 SQLite store — on a machine with module access.
+4. Phase E distribution — code signing, Homebrew/Scoop/.deb, real Docker and
    GitHub release run.
 
 User-side tasks: set a real ARCHWAY_REPO, run docker compose up --build once,

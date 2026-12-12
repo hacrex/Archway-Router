@@ -20,8 +20,20 @@
 - Test: `internal/managed/managed_test.go` asserted file mode 0600, which Windows cannot represent; it now skips that assertion on Windows.
 
 ### Added
+- Phase C depth items:
+  - C1 Reasoning effort per combo/target (`reasoning_effort` on `config.Target`, UI
+    dropdown in the combo editor; passed to models that support it).
+  - C2 Optional token trimming per combo (`trim_tokens`, bypass header
+    `X-Archway-Bypass-Trimming`).
+  - C3 Embeddings passthrough (`POST /v1/embeddings`).
+  - C4 Gemini `generateContent` API (`"type": "gemini"` providers).
+  - C5 Opt-in request body logs (`body_logs.enabled`, `GET /admin/api/bodies/{id}`,
+    redaction and retention).
 - Tests: `/v1/responses` proxying, streaming usage, bad requests (`internal/api/responses_test.go`).
 - Tests: native Anthropic upstream passthrough (request, response, stream, fallback from OpenAI target) (`internal/api/native_test.go`).
+- Tests: token trimming (`internal/api/trim_test.go`), Gemini adapter (`internal/adapter/gemini_test.go`), body log (`internal/store/bodies_test.go`), embeddings proxy (`internal/api/responses_test.go`).
+- `internal/store/bodies.go` — opt-in body log linked to request records by `body_id`.
+- `GET /admin/api/bodies/{id}` admin endpoint to retrieve a stored body.
 - `LICENSE` (MIT), `.gitignore`, `.gitattributes` (LF normalisation).
 - Free-tier tracker page backend (`internal/managed/freetiers.go`) and `/admin/api/freetiers`.
 

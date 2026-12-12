@@ -33,6 +33,8 @@ type Server struct {
 	Router *router.Router
 	Keys   *auth.Keys
 	Store  store.Store
+	// Bodies is the opt-in body log. Nil when body logging is disabled.
+	Bodies *store.BodyStore
 	Listen string // shown in connect snippets
 	// Manager applies provider and combo edits. Nil disables editing.
 	Manager *managed.Manager
@@ -74,6 +76,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /admin/api/budget", s.guard(s.getBudget))
 	mux.HandleFunc("PUT /admin/api/budget", s.guard(s.putBudget))
 	mux.HandleFunc("GET /admin/api/freetiers", s.guard(s.freeTiers))
+	mux.HandleFunc("GET /admin/api/bodies/{id}", s.guard(s.getBody))
 	return mux
 }
 
@@ -464,6 +467,23 @@ func (s *Server) freeTiers(w http.ResponseWriter, r *http.Request) {
 		out = append(out, entry)
 	}
 	writeJSON(w, out)
+}
+
+// getBody returns a previously stored request body by ID. Only available when
+// body logging is enabled.
+func (s *Server) getBody(w http.ResponseWriter, r *http.Request) {
+	if s.Bodies == nil {
+		writeErr(w, http.StatusNotImplemented, "body logging is not enabled")
+		return
+	}
+	id := r.PathValue("id")
+	body, ok := s.Bodies.Get(id)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "body not found")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Write(body)
 }
 
 func filterSince(recs []store.Record, t time.Time) []store.Record {

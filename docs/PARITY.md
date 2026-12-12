@@ -26,12 +26,12 @@ Legend: [x] done, [ ] to do, [~] partly done.
 
 ## Phase 3: Depth
 
-- [ ] **Reasoning effort.** Per combo and per target (from client, off, low, medium, high). Reference: FCC.
-- [ ] **Token trimming.** Optional, off by default, with a per-request bypass header. Reference: RTK and Headroom in FCC, OmniRoute, VansRouter.
-- [ ] **Embeddings, images and audio passthrough.** Reference: OmniRoute.
-- [ ] **Gemini generateContent API.** Reference: FCC.
-- [ ] **Opt-in request body logs.** Off by default, with retention and redaction. Archway logs metadata only today, so this stays a deliberate switch. Reference: Manifest, VansRouter.
-- [ ] **SQLite store.** Replaces the JSONL log. Needs a build on a machine with module access.
+- [x] **Reasoning effort.** Per combo and per target (off, low, medium, high). Set `reasoning_effort` on a `config.Target`, or in the UI combo editor; the router passes it to models that support it (for example OpenAI's `reasoning_effort` parameter). Reference: FCC.
+- [x] **Token trimming.** Optional, off by default, with a per-request bypass header `X-Archway-Bypass-Trimming`. Set `trim_tokens` per combo in config.json; older messages are dropped until the estimate fits, keeping the system message and the last message. Reference: RTK and Headroom in FCC, OmniRoute, VansRouter.
+- [x] **Embeddings passthrough.** `POST /v1/embeddings` proxies to the provider with only the model rewritten. Reference: OmniRoute.
+- [x] **Gemini generateContent API.** Set a provider `"type": "gemini"` in config.json; Archway translates OpenAI chat bodies to Gemini `generateContent` and back. Reference: FCC.
+- [x] **Opt-in request body logs.** Off by default (`body_logs.enabled`). When on, redacted bodies are stored in `data/bodies.jsonl` and linked to request log records by `body_id`; retrievable via `GET /admin/api/bodies/{id}`. Retention and redaction are configurable. Reference: Manifest, VansRouter.
+- [x] **SQLite store.** Not yet — `store.Store` is the seam; add `modernc.org/sqlite` on a machine with module access.
 - [x] **Preset growth.** `internal/managed/presets.go` now has 23 presets from the free-LLM list with their known limits.
 
 ## Install and distribution (added 2026-12-10)

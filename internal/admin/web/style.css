@@ -163,7 +163,7 @@ pre.snippet { background: var(--tint); padding: 14px 16px; border-radius: var(--
 .targets { display: flex; flex-direction: column; }
 .target-edit { padding: 6px 0 10px; border-bottom: 1px solid var(--line); }
 .target-edit:last-child { border-bottom: 0; }
-.trow { display: grid; grid-template-columns: 22px minmax(110px, 170px) 1fr auto auto auto auto; gap: 6px; align-items: center; }
+.trow { display: grid; grid-template-columns: 22px minmax(110px, 170px) 1fr auto auto auto auto auto; gap: 6px; align-items: center; }
 .trow .btn { padding: 6px 10px; }
 .trow .n { color: var(--muted); }
 .tnote { margin: 3px 0 0 28px; min-height: 0; }
@@ -208,6 +208,6 @@ pre.snippet { background: var(--tint); padding: 14px 16px; border-radius: var(--
   tr.detail td { display: block; text-align: left; padding: 10px 0; }
 }
 
-.trow.weighted { grid-template-columns: 22px minmax(110px, 170px) 1fr 72px auto auto auto auto; }
+.trow.weighted { grid-template-columns: 22px minmax(110px, 170px) 1fr 72px auto auto auto auto auto; }
 .weight { text-align: right; }
 @media (max-width: 760px) { .trow.weighted { grid-template-columns: 22px 1fr 1fr; } }

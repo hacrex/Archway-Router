@@ -101,3 +101,60 @@ func TestResponsesRejectsBadRequests(t *testing.T) {
 		t.Fatalf("unauthenticated /v1/responses: %d", anon.StatusCode)
 	}
 }
+
+func TestEmbeddingsProxiesToEmbeddingsPath(t *testing.T) {
+	var path, body string
+	e := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		path = r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		body = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"object":"list","data":[{"object":"embedding","embedding":[0.1,0.2],"index":0}]}`)
+	})
+	resp := e.postPath(t, "/v1/embeddings", `{"model":"hermes","input":"hello world"}`)
+	defer resp.Body.Close()
+	got, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status %d body %s", resp.StatusCode, got)
+	}
+	if path != "/embeddings" {
+		t.Fatalf("upstream path = %q, want /embeddings", path)
+	}
+	if !strings.Contains(body, `"model":"real-model"`) || !strings.Contains(body, `"input":"hello world"`) {
+		t.Fatalf("upstream body = %s", body)
+	}
+	if !strings.Contains(string(got), `"object":"list"`) {
+		t.Fatalf("client body = %s", got)
+	}
+	if resp.Header.Get("X-Archway-Target") != "p/real-model" {
+		t.Fatalf("target header = %q", resp.Header.Get("X-Archway-Target"))
+	}
+	recs, _ := e.st.Recent(1)
+	if len(recs) != 1 || recs[0].Combo != "hermes" || recs[0].Status != 200 || recs[0].Target != "p/real-model" {
+		t.Fatalf("log = %+v", recs)
+	}
+}
+
+func TestEmbeddingsRejectsBadRequests(t *testing.T) {
+	e := setup(t, func(w http.ResponseWriter, r *http.Request) {})
+	for body, want := range map[string]int{
+		`not json`:            400,
+		`{"input":"hello"}`:   400,
+		`{"model":"missing"}`: 404,
+	} {
+		resp := e.postPath(t, "/v1/embeddings", body)
+		resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Errorf("%s -> %d, want %d", body, resp.StatusCode, want)
+		}
+	}
+	req, _ := http.NewRequest("POST", e.srv.URL+"/v1/embeddings", strings.NewReader(`{"model":"hermes","input":"hi"}`))
+	anon, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	anon.Body.Close()
+	if anon.StatusCode != 401 {
+		t.Fatalf("unauthenticated /v1/embeddings: %d", anon.StatusCode)
+	}
+}

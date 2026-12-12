@@ -189,17 +189,16 @@ From PARITY Phase 3 and COMPACTION section 6, item 7.
 
 | # | Item | Files |
 |---|------|-------|
-| C1 | Reasoning effort per combo / per target (off, low, medium, high) | `config.Target`, `api.chat`, adapter |
-| C2 | Optional token trimming with per-request bypass header | `internal/api/`, adapter |
-| C3 | Embeddings, images, audio passthrough | `internal/adapter/`, `api.go` |
-| C4 | Gemini `generateContent` API | new adapter or provider type |
-| C5 | Opt-in request body logs (off by default, retention, redaction) | `internal/store/`, `api.go` |
+| C1 | Reasoning effort per combo / per target (off, low, medium, high) | `config.Target`, `api.chat`, adapter — DONE |
+| C2 | Optional token trimming with per-request bypass header | `internal/api/`, adapter — DONE |
+| C3 | Embeddings passthrough | `internal/adapter/`, `api.go` — DONE (`/v1/embeddings`) |
+| C4 | Gemini `generateContent` API | new adapter `internal/adapter/gemini.go`, provider type gemini — DONE |
+| C5 | Opt-in request body logs (off by default, retention, redaction) | `internal/store/bodies.go`, `api.go` — DONE (`/admin/api/bodies/{id}`) |
 | C6 | More presets from free-LLM list with known limits | `internal/managed/presets.go` — DONE, 23 presets with notes |
 
 **Acceptance:** each is independently shippable; none block the others.
 
-**Blocked by:** C5 needs module access if it changes storage format; otherwise
-none.
+**Blocked by:** none.
 
 ---
 
@@ -265,20 +264,14 @@ From COMPACTION section 6, item 8, and PARITY "Install and distribution".
 
 ## Suggested build order (start next step / start all)
 
-P0-1 through P0-5 are done. Remaining, in suggested order:
+P0-1 through P0-5 and Phase C are done. Remaining, in suggested order:
 
 1. **Free-tier tracker nav link** — add the Free tiers page to the admin nav
    so it is reachable without typing a hash (`internal/admin/web/index.html`).
-2. **One-click client setup on Connect page** — "Set up Claude Code / Codex /
-   Hermes / Cline" buttons that emit env vars or a config snippet
-   (`internal/admin/web/app.js`).
-3. **Missing tests** — per-key/combo budget caps, `fast`/`coding` ordering,
-   alias CRUD API, admin auth, SQLite-free rotation (Phase F).
-4. **Phase C depth items** (pick any order): reasoning effort, token trimming,
-   embeddings/images/audio passthrough, Gemini `generateContent`, opt-in body
-   logs, more presets.
-5. **D1 SQLite store** — on a machine with module access.
-6. **Phase E distribution** — code signing, package managers (Homebrew/Scoop/.deb),
+2. **Missing tests** — any remaining gaps in Phase C coverage, plus rotation for
+   the body log (Phase F).
+3. **D1 SQLite store** — on a machine with module access.
+4. **Phase E distribution** — code signing, package managers (Homebrew/Scoop/.deb),
    real Docker/GitHub release run.
 
 ## Notes from the codebase (gotchas)

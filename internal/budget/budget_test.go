@@ -79,7 +79,7 @@ func TestPerKeyAndPerComboCaps(t *testing.T) {
 		{TS: now, KeyID: "k2", Combo: "free", CostUSD: 0},
 	}}
 	g := &Guard{Store: fs, Now: func() time.Time { return now },
-		KeyCaps: map[string]config.Limit{"k1": {DailyUSD: 3}},
+		KeyCaps:   map[string]config.Limit{"k1": {DailyUSD: 3}},
 		ComboCaps: map[string]config.Limit{"paid": {DailyUSD: 3}}}
 	_, _, perKey, perCmb := g.spendAll()
 	if perKey["k1"].DailyUSD != 4 || perCmb["paid"].DailyUSD != 4 {

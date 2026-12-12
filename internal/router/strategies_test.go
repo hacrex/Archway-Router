@@ -135,7 +135,8 @@ func TestConfigRejectsBadStrategyAliasAndWeight(t *testing.T) {
 func TestFastOrdersByLowestLatency(t *testing.T) {
 	lat := map[string]time.Duration{"a": 200 * time.Millisecond, "b": 50 * time.Millisecond}
 	s := Fast{Lat: func(t config.Target) (time.Duration, bool) {
-		d, ok := lat[t.Provider]; return d, ok
+		d, ok := lat[t.Provider]
+		return d, ok
 	}}
 	ts := []config.Target{tg("a"), tg("b"), tg("c")}
 	got := names(s.Order(ts))

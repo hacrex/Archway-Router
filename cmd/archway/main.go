@@ -148,6 +148,14 @@ func serve(args []string) error {
 		return err
 	}
 	defer st.Close()
+	var bs *store.BodyStore
+	if cfg.BodyLogs.Enabled {
+		bs, err = store.OpenBodyLog(cfg.DataDir)
+		if err != nil {
+			return err
+		}
+		defer bs.Close()
+	}
 
 	for _, p := range cfg.Providers {
 		if len(p.KeyEnvs) > 0 && len(p.Keys()) == 0 {
@@ -168,7 +176,17 @@ func serve(args []string) error {
 		log.Info("budget caps on", "daily_usd", guard.Daily, "monthly_usd", guard.Monthly,
 			"key_caps", len(guard.KeyCaps), "combo_caps", len(guard.ComboCaps))
 	}
-	srv := &api.Server{Router: rt, Keys: ks, Store: st, Log: log, StreamUsage: !cfg.DisableStreamUsage, Budget: guard}
+	srv := &api.Server{
+		Router:             rt,
+		Keys:               ks,
+		Store:              st,
+		Log:                log,
+		StreamUsage:        !cfg.DisableStreamUsage,
+		Budget:             guard,
+		Bodies:             bs,
+		BodyLogsRedactKeys: cfg.BodyLogs.RedactKeys,
+		BodyLogsMaxBytes:   cfg.BodyLogs.MaxBytes,
+	}
 	root := http.NewServeMux()
 	root.Handle("/", srv.Handler())
 	if tok := os.Getenv("ARCHWAY_ADMIN_TOKEN"); tok == "" {
@@ -176,7 +194,7 @@ func serve(args []string) error {
 	} else if len(tok) < 16 {
 		return errors.New("ARCHWAY_ADMIN_TOKEN must be at least 16 characters")
 	} else {
-		ad := &admin.Server{Token: tok, Router: rt, Keys: ks, Store: st, Listen: cfg.Listen, Manager: mgr, Budget: guard}
+		ad := &admin.Server{Token: tok, Router: rt, Keys: ks, Store: st, Listen: cfg.Listen, Manager: mgr, Budget: guard, Bodies: bs}
 		root.Handle("/admin/", ad.Handler())
 		log.Info("admin UI enabled", "url", "http://"+cfg.Listen+"/admin/")
 	}
