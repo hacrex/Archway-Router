@@ -77,6 +77,9 @@ func (s *Server) Handler() http.Handler {
 // router falls back to free targets instead of refusing.
 func (s *Server) budgetPlan(k *auth.Key, model string) (blocked string, skipPriced bool) {
 	g := s.Budget
+	if s.Router.StrictBudget() {
+		return "", false
+	}
 	if !g.Enabled() {
 		return "", false
 	}
@@ -200,10 +203,16 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		raw = withStreamUsage(raw)
 	}
 	pl := router.Payload{Kind: adapter.KindOpenAI, Body: raw, SkipPriced: skipPriced}
-	out, err := s.Router.DispatchPayload(r.Context(), probe.Model, pl)
+	out, err := s.dispatch(r.Context(), k, probe.Model, pl, &rec)
 	if err != nil {
 		var af *router.AllFailedError
 		switch {
+		case errors.Is(err, budget.ErrDenied):
+			rec.Status = http.StatusPaymentRequired
+			writeErr(w, rec.Status, "budget_exceeded", err.Error())
+		case errors.Is(err, budget.ErrLedger):
+			rec.Status = http.StatusServiceUnavailable
+			writeErr(w, rec.Status, "budget_unavailable", err.Error())
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
@@ -225,6 +234,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	defer out.Resp.Body.Close()
 	rec.Target = out.Target.String()
 	rec.Status = out.Resp.StatusCode
+	if out.Reservation != nil {
+		rec.CostUSD = out.Reservation.ReservedUSD()
+		rec.UsageConfidence = "reserved"
+	}
 	if len(out.Trail) > 1 {
 		rec.Trail = out.Trail
 	}
@@ -250,9 +263,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	n, err := copyFlush(w, src)
 	rec.Bytes = n
 	if tap != nil {
-		rec.TokensIn, rec.TokensOut = tap.Result()
-		rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
-		s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+		s.account(out, tap, &rec, err == nil && r.Context().Err() == nil, false)
 	}
 	if err != nil && r.Context().Err() == nil {
 		// Headers are gone, so we cannot switch targets mid-stream.
@@ -306,10 +317,16 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 		w.Header().Set("X-Archway-Budget-Warning", msg)
 	}
 	pl := router.Payload{Kind: adapter.KindResponses, Body: raw, SkipPriced: skipPriced}
-	out, err := s.Router.DispatchPayload(r.Context(), probe.Model, pl)
+	out, err := s.dispatch(r.Context(), k, probe.Model, pl, &rec)
 	if err != nil {
 		var af *router.AllFailedError
 		switch {
+		case errors.Is(err, budget.ErrDenied):
+			rec.Status = http.StatusPaymentRequired
+			writeErr(w, rec.Status, "budget_exceeded", err.Error())
+		case errors.Is(err, budget.ErrLedger):
+			rec.Status = http.StatusServiceUnavailable
+			writeErr(w, rec.Status, "budget_unavailable", err.Error())
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
@@ -331,6 +348,10 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 	defer out.Resp.Body.Close()
 	rec.Target = out.Target.String()
 	rec.Status = out.Resp.StatusCode
+	if out.Reservation != nil {
+		rec.CostUSD = out.Reservation.ReservedUSD()
+		rec.UsageConfidence = "reserved"
+	}
 	if len(out.Trail) > 1 {
 		rec.Trail = out.Trail
 	}
@@ -354,9 +375,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 	n, err := copyFlush(w, src)
 	rec.Bytes = n
 	if tap != nil {
-		rec.TokensIn, rec.TokensOut = tap.Result()
-		rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
-		s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+		s.account(out, tap, &rec, err == nil && r.Context().Err() == nil, false)
 	}
 	if err != nil && r.Context().Err() == nil {
 		rec.Err = "stream interrupted: " + err.Error()
@@ -407,10 +426,16 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 		w.Header().Set("X-Archway-Budget-Warning", msg)
 	}
 	pl := router.Payload{Kind: adapter.KindEmbeddings, Body: raw, SkipPriced: skipPriced}
-	out, err := s.Router.DispatchPayload(r.Context(), probe.Model, pl)
+	out, err := s.dispatch(r.Context(), k, probe.Model, pl, &rec)
 	if err != nil {
 		var af *router.AllFailedError
 		switch {
+		case errors.Is(err, budget.ErrDenied):
+			rec.Status = http.StatusPaymentRequired
+			writeErr(w, rec.Status, "budget_exceeded", err.Error())
+		case errors.Is(err, budget.ErrLedger):
+			rec.Status = http.StatusServiceUnavailable
+			writeErr(w, rec.Status, "budget_unavailable", err.Error())
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
@@ -432,6 +457,10 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 	defer out.Resp.Body.Close()
 	rec.Target = out.Target.String()
 	rec.Status = out.Resp.StatusCode
+	if out.Reservation != nil {
+		rec.CostUSD = out.Reservation.ReservedUSD()
+		rec.UsageConfidence = "reserved"
+	}
 	if len(out.Trail) > 1 {
 		rec.Trail = out.Trail
 	}
@@ -452,9 +481,7 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 	n, err := io.Copy(w, src)
 	rec.Bytes = n
 	if tap != nil {
-		rec.TokensIn, rec.TokensOut = tap.Result()
-		rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
-		s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+		s.account(out, tap, &rec, err == nil && r.Context().Err() == nil, true)
 	}
 	if err != nil && r.Context().Err() == nil {
 		rec.Err = "stream interrupted: " + err.Error()
@@ -489,4 +516,37 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"message": msg, "type": code, "code": code}})
+}
+
+func (s *Server) dispatch(ctx context.Context, k *auth.Key, model string, pl router.Payload, rec *store.Record) (*router.Outcome, error) {
+	if s.Router.StrictBudget() {
+		pl.Budget = s.Budget
+		pl.ClientKey = k
+		rec.LedgerManaged = true
+	}
+	return s.Router.DispatchPayload(ctx, model, pl)
+}
+
+func (s *Server) account(out *router.Outcome, tap *usageTap, rec *store.Record, complete, embedding bool) {
+	rec.TokensIn, rec.TokensOut = tap.Result()
+	if out.Reservation != nil {
+		rec.CostUSD = out.Reservation.ReservedUSD()
+		rec.UsageConfidence = "reserved"
+		if complete && tap.Complete(embedding) {
+			if err := out.Reservation.Settle(rec.TokensIn, rec.TokensOut); err != nil {
+				s.Log.Error("budget settlement failed", "err", err)
+			} else {
+				rec.CostUSD = out.Reservation.Cost(rec.TokensIn, rec.TokensOut)
+				rec.UsageConfidence = "reported"
+			}
+		}
+	} else {
+		rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
+		if complete && tap.Complete(embedding) {
+			rec.UsageConfidence = "reported"
+		} else {
+			rec.UsageConfidence = "unknown"
+		}
+	}
+	s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
 }

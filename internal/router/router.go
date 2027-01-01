@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/example/archway/internal/adapter"
+	"github.com/example/archway/internal/auth"
+	"github.com/example/archway/internal/budget"
 	"github.com/example/archway/internal/config"
 )
 
@@ -34,6 +36,8 @@ type Payload struct {
 	// SkipPriced drops every target that has a price entry. The budget layer
 	// sets it when a cap is reached but an unpriced (free) target can serve.
 	SkipPriced bool
+	Budget     *budget.Guard
+	ClientKey  *auth.Key
 }
 
 // AllFailedError means every target was tried (or skipped) without success.
@@ -69,7 +73,8 @@ type Outcome struct {
 	Target config.Target
 	// Trail lists every target considered, in order, ending with the winner
 	// ("groq/m: upstream 500", "deepseek/m: ok"). Length 1 means no fallback.
-	Trail []string
+	Trail       []string
+	Reservation *budget.Reservation
 }
 
 type Options struct {
@@ -78,21 +83,22 @@ type Options struct {
 }
 
 type Router struct {
-	hmu       sync.Mutex // guards health
-	health    map[string]*provHealth
-	mu        sync.RWMutex // guards providers, combos, retries, ttfb, pricing (swapped by Reload)
-	now       func() time.Time
-	providers map[string]*Provider
-	combos    map[string]*Combo
-	breaker   *Breaker
-	locks     *lockout
-	retries   int
-	ttfb      time.Duration
-	idle      time.Duration
-	sleep     func(time.Duration)
-	pricing   map[string]config.Price
-	aliases   []aliasRule
-	lats      *latencyTracker
+	hmu          sync.Mutex // guards health
+	health       map[string]*provHealth
+	mu           sync.RWMutex // guards providers, combos, retries, ttfb, pricing (swapped by Reload)
+	now          func() time.Time
+	providers    map[string]*Provider
+	combos       map[string]*Combo
+	breaker      *Breaker
+	locks        *lockout
+	retries      int
+	ttfb         time.Duration
+	idle         time.Duration
+	sleep        func(time.Duration)
+	pricing      map[string]config.Price
+	aliases      []aliasRule
+	lats         *latencyTracker
+	strictBudget bool
 }
 
 func New(cfg *config.Config, opt Options) *Router {
@@ -103,17 +109,18 @@ func New(cfg *config.Config, opt Options) *Router {
 	sleep := opt.Sleep
 	// A nil sleep uses cancellable backoff; tests can inject a no-op.
 	r := &Router{
-		now:       now,
-		health:    map[string]*provHealth{},
-		providers: map[string]*Provider{},
-		combos:    map[string]*Combo{},
-		breaker:   NewBreaker(cfg.Breaker.Threshold, time.Duration(cfg.Breaker.CooldownSec)*time.Second, now),
-		locks:     newLockout(now),
-		retries:   cfg.Retries,
-		ttfb:      time.Duration(cfg.FirstByteTimeoutSec) * time.Second,
-		sleep:     sleep,
-		pricing:   cfg.Pricing,
-		lats:      newLatencyTracker(),
+		now:          now,
+		health:       map[string]*provHealth{},
+		providers:    map[string]*Provider{},
+		combos:       map[string]*Combo{},
+		breaker:      NewBreaker(cfg.Breaker.Threshold, time.Duration(cfg.Breaker.CooldownSec)*time.Second, now),
+		locks:        newLockout(now),
+		retries:      cfg.Retries,
+		ttfb:         time.Duration(cfg.FirstByteTimeoutSec) * time.Second,
+		sleep:        sleep,
+		pricing:      cfg.Pricing,
+		lats:         newLatencyTracker(),
+		strictBudget: cfg.StrictBudget,
 	}
 	r.Reload(cfg)
 	return r
@@ -233,6 +240,13 @@ func (r *Router) Seed(provider string, req int, tok int64) {
 }
 
 // Cost returns the USD cost of a request on a target (0 when unpriced).
+func (r *Router) StrictBudget() bool { return r.strictBudget }
+func (r *Router) Price(t config.Target) (config.Price, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	p, ok := r.pricing[t.String()]
+	return p, ok
+}
 func (r *Router) Cost(t config.Target, in, out int64) float64 {
 	r.mu.RLock()
 	pr := r.pricing[t.Provider+"/"+t.Model]
@@ -368,7 +382,11 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	if !ok {
 		return nil, fmt.Errorf("%w: %q", ErrNoCombo, name)
 	}
+	if r.strictBudget && (pl.Budget == nil || pl.Budget.Ledger == nil || pl.ClientKey == nil) {
+		return nil, budget.ErrLedger
+	}
 	var reasons []string
+	var denied error
 	for _, t := range combo.Strategy.Order(combo.Targets) {
 		p := r.prov(t.Provider)
 		if p == nil {
@@ -416,7 +434,7 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 			return nil, err
 		}
 		start := r.now()
-		out, err := r.tryTarget(ctx, p, t, b, kind, t.ReasoningEffort)
+		out, err := r.tryTarget(ctx, p, t, b, kind, t.ReasoningEffort, pl, name, combo.Name)
 		if err == nil {
 			combo.Strategy.Success(t)
 			r.lats.record(t, r.now().Sub(start))
@@ -426,12 +444,21 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		if errors.Is(err, budget.ErrLedger) {
+			return nil, err
+		}
+		if errors.Is(err, budget.ErrDenied) {
+			denied = err
+		}
 		reasons = append(reasons, fmt.Sprintf("%s: %v", t, err))
+	}
+	if denied != nil {
+		return nil, denied
 	}
 	return nil, &AllFailedError{Reasons: reasons}
 }
 
-func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind, reasoningEffort string) (*Outcome, error) {
+func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind, reasoningEffort string, pl Payload, requested, canonical string) (*Outcome, error) {
 	retries, ttfb, idle := r.settings()
 	attempts := p.Keys.Len() + retries
 	if attempts < 1 {
@@ -455,6 +482,21 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 		if err != nil {
 			r.breaker.Neutral(p.Name)
 			return nil, err
+		}
+		var reservation *budget.Reservation
+		if r.strictBudget {
+			price, known := r.Price(t)
+			if err := strictRequestBounds(body, kind, price); err != nil {
+				release()
+				r.breaker.Neutral(p.Name)
+				return nil, err
+			}
+			reservation, err = pl.Budget.Reserve(pl.ClientKey, requested, canonical, t.String(), price, known, kind == adapter.KindEmbeddings)
+			if err != nil {
+				release()
+				r.breaker.Neutral(p.Name)
+				return nil, err
+			}
 		}
 		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, idle, kind, reasoningEffort)
 		if err != nil {
@@ -485,7 +527,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 					r.noteErr(p.Name, err.Error())
 				}
 			}}
-			return &Outcome{Resp: resp, Target: t}, nil
+			return &Outcome{Resp: resp, Target: t, Reservation: reservation}, nil
 		case code == http.StatusTooManyRequests:
 			p.Keys.Cooldown(idx, retryAfter(resp, now))
 			r.breaker.Neutral(p.Name)
@@ -516,7 +558,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			// Other 4xx are the client's problem: pass them through unchanged.
 			r.breaker.Success(p.Name)
 			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
-			return &Outcome{Resp: resp, Target: t}, nil
+			return &Outcome{Resp: resp, Target: t, Reservation: reservation}, nil
 		}
 		cancel()
 		resp.Body.Close()
@@ -529,6 +571,9 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 // byte (bounded by the first-byte timeout) so a dead stream can still fall
 // back. The returned cancel must be called when the body is finished.
 func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb, idle time.Duration, kind adapter.Kind, reasoningEffort string) (*http.Response, context.CancelFunc, error) {
+	if r.strictBudget {
+		ctx = adapter.NoRedirects(ctx)
+	}
 	actx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(ttfb, cancel)
 	resp, err := r.adapterOf(p).Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind, ReasoningEffort: reasoningEffort})
@@ -853,4 +898,45 @@ func (r *Router) Models(ctx context.Context, provider string) ([]string, error) 
 		return nil, errors.New("no usable key (none configured, or all cooling down)")
 	}
 	return oa.Models(ctx, p.BaseURL, key)
+}
+
+// strictRequestBounds rejects explicit output requests outside the trusted aggregate
+// provider ceiling and hosted tools that may carry non-token charges.
+func strictRequestBounds(body []byte, kind adapter.Kind, p config.Price) error {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(body, &m); err != nil {
+		return fmt.Errorf("%w: invalid request", budget.ErrDenied)
+	}
+	for _, key := range []string{"max_tokens", "max_completion_tokens", "max_output_tokens"} {
+		if v, ok := m[key]; ok && string(v) != "null" {
+			var n int64
+			if err := json.Unmarshal(v, &n); err != nil || n < 0 || (p.MaxOutputTokens > 0 && n > p.MaxOutputTokens) {
+				return fmt.Errorf("%w: output token limit outside configured ceiling", budget.ErrDenied)
+			}
+		}
+	}
+	for _, key := range []string{"n", "best_of"} {
+		if v, ok := m[key]; ok && string(v) != "null" {
+			var n int64
+			if err := json.Unmarshal(v, &n); err != nil || n != 1 {
+				return fmt.Errorf("%w: multiple completions unsupported in strict budget mode", budget.ErrDenied)
+			}
+		}
+	}
+	if kind == adapter.KindResponses {
+		var tools []struct {
+			Type string `json:"type"`
+		}
+		if v, ok := m["tools"]; ok {
+			if err := json.Unmarshal(v, &tools); err != nil {
+				return fmt.Errorf("%w: invalid tools", budget.ErrDenied)
+			}
+			for _, t := range tools {
+				if t.Type != "function" {
+					return fmt.Errorf("%w: hosted tools may have non-token fees", budget.ErrDenied)
+				}
+			}
+		}
+	}
+	return nil
 }

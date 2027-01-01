@@ -197,7 +197,9 @@ The full feature plan against Free Claude Code, OmniRoute, VansRouter and Manife
 "budget": { "daily_usd": 5, "monthly_usd": 50 }
 ```
 
-Spend comes from the request log and your `pricing` table, so only priced targets count and free tiers cost nothing. Once a cap is reached, paid targets are skipped and a free (unpriced) target serves if one exists; otherwise requests get HTTP 402 `budget_exceeded` until 00:00 UTC (daily) or the 1st (monthly). The Overview page shows spend against each cap.
+By default (legacy budget mode), spend comes from the request log and your `pricing` table, so only priced targets count and free tiers cost nothing. Once a cap is reached, paid targets are skipped and a free (unpriced) target serves if one exists; otherwise requests get HTTP 402 `budget_exceeded` until 00:00 UTC (daily) or the 1st (monthly). The Overview page shows spend against each cap.
+
+For opt-in durable per-attempt reservations, explicit free/paid/unknown pricing, and crash recovery, see [Strict budgeting](docs/STRICT_BUDGET.md). Legacy budgets are not hard concurrent spending limits.
 
 You can also set caps per client key and per combo (`budget.keys` and `budget.combos` in config.json, or on the admin UI), each with its own daily and monthly limit. `warning_pct` (default 80) shows a warning banner on the Overview once a cap is that far spent.
 

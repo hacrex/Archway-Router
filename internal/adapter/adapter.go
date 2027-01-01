@@ -190,7 +190,15 @@ func (a *OpenAI) Models(ctx context.Context, baseURL, key string) ([]string, err
 
 // sameOriginRedirect permits normal path redirects but prevents forwarding
 // prompt bodies or provider credentials to a different origin.
+type noRedirectKey struct{}
+
+func NoRedirects(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRedirectKey{}, true)
+}
 func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 0 && via[0].Context().Value(noRedirectKey{}) == true {
+		return fmt.Errorf("redirect refused in strict budget mode")
+	}
 	if len(via) >= 10 {
 		return fmt.Errorf("too many upstream redirects")
 	}

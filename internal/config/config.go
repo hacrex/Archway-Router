@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -45,9 +46,35 @@ type Provider struct {
 
 // Price is USD per million tokens.
 type Price struct {
-	In  float64 `json:"in"`
-	Out float64 `json:"out"`
+	In              float64 `json:"in"`
+	Out             float64 `json:"out"`
+	Free            bool    `json:"free,omitempty"`
+	MaxInputTokens  int64   `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens int64   `json:"max_output_tokens,omitempty"`
 }
+
+// PriceState distinguishes explicit free pricing from missing/incomplete entries.
+type PriceState string
+
+const (
+	PriceUnknown PriceState = "unknown"
+	PriceFree    PriceState = "free"
+	PricePaid    PriceState = "paid"
+)
+
+func (p Price) State(known bool) PriceState {
+	if !known {
+		return PriceUnknown
+	}
+	if p.In > 0 || p.Out > 0 {
+		return PricePaid
+	}
+	if p.Free {
+		return PriceFree
+	}
+	return PriceUnknown
+}
+func (p Price) Cost(in, out int64) float64 { return (float64(in)*p.In + float64(out)*p.Out) / 1e6 }
 
 // Keys resolves the provider keys from the environment. Keys are never stored
 // in the config file. A provider with no key_envs gets one empty key (keyless
@@ -125,6 +152,8 @@ type Config struct {
 	// Budget stops spending once a daily or monthly USD cap is reached. It uses
 	// the pricing table, so only priced targets count toward it.
 	Budget Budget `json:"budget"`
+	// StrictBudget is startup-only and preserves legacy soft caps when false.
+	StrictBudget bool `json:"strict_budget,omitempty"`
 	// Aliases map a model name a client sends to a combo (or provider/model).
 	// "*" matches any run of characters: {"claude-opus-*": "smart", "claude-*haiku*": "fast"}.
 	Aliases map[string]string `json:"aliases"`
@@ -227,7 +256,7 @@ func (c *Config) Validate() error {
 	}
 	for k, pr := range c.Pricing {
 		i := strings.Index(k, "/")
-		if i <= 0 || i == len(k)-1 || !provs[k[:i]] || pr.In < 0 || pr.Out < 0 {
+		if i <= 0 || i == len(k)-1 || !provs[k[:i]] || pr.In < 0 || pr.Out < 0 || math.IsNaN(pr.In) || math.IsNaN(pr.Out) || math.IsInf(pr.In, 0) || math.IsInf(pr.Out, 0) || pr.MaxInputTokens < 0 || pr.MaxOutputTokens < 0 || (pr.Free && (pr.In > 0 || pr.Out > 0)) {
 			return fmt.Errorf("config: pricing key %q must be an existing provider/model with non-negative prices", k)
 		}
 	}

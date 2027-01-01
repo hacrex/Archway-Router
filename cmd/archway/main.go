@@ -41,6 +41,9 @@ const usage = `archway <command> [flags]
   check                     validate the config and show provider key counts
   keygen                    print a new ARCHWAY_MASTER_KEY (encrypts provider keys stored by the UI)
   ping [-combo NAME]        send one tiny request to every target and report what works
+  ledger pending            list unresolved strict budget reservations (gateway stopped)
+  ledger reconcile -id ID -actual-usd AMOUNT
+                            settle using verified billing (gateway stopped)
   stats [-since 24h]        requests, errors, tokens, cost per target, and quota use today
   keys create -name NAME    create a client key (printed once) [-combos a,b]
   keys list                 list client keys
@@ -79,6 +82,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Keep this value safe and out of config files. Losing it makes stored provider keys unreadable.")
 	case "ping":
 		err = ping(os.Args[2:])
+	case "ledger":
+		err = budgetLedger(os.Args[2:])
 	case "stats":
 		err = stats(os.Args[2:])
 	case "keys":
@@ -143,6 +148,11 @@ func serve(args []string) error {
 	if list, _ := ks.List(); len(list) == 0 {
 		log.Warn("no client keys yet: every request will be rejected. Run: archway keys create -name hermes")
 	}
+	lock, err := budget.LockDirectory(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	st, err := store.OpenJSONL(cfg.DataDir)
 	if err != nil {
 		return err
@@ -171,6 +181,19 @@ func serve(args []string) error {
 	seedQuota(rt, st, log)
 	guard := &budget.Guard{Store: st, Daily: cfg.Budget.DailyUSD, Monthly: cfg.Budget.MonthlyUSD,
 		KeyCaps: cfg.Budget.Keys, ComboCaps: cfg.Budget.Combos, WarningPct: cfg.Budget.WarningPct}
+	if cfg.StrictBudget {
+		records, err := st.StrictRecent()
+		if err != nil {
+			return err
+		}
+		ledger, err := budget.OpenLedger(cfg.DataDir, records)
+		if err != nil {
+			return err
+		}
+		defer ledger.Close()
+		guard.Ledger = ledger
+		log.Info("strict budget ledger enabled")
+	}
 	mgr.AttachBudget(guard)
 	if guard.Enabled() {
 		log.Info("budget caps on", "daily_usd", guard.Daily, "monthly_usd", guard.Monthly,
@@ -408,6 +431,9 @@ func ping(args []string) error {
 		return err
 	}
 	cfg := mgr.Effective()
+	if cfg.StrictBudget {
+		return errors.New("ping is disabled in strict budget mode; use an authenticated /v1 request instead")
+	}
 	rt := router.New(cfg, router.Options{})
 	seen := map[string]bool{}
 	fails := 0

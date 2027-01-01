@@ -158,7 +158,7 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 		d, m := s.Budget.Spend()
 		caps := s.Budget.Caps()
 		bud = map[string]any{"daily_usd": caps.DailyUSD, "monthly_usd": caps.MonthlyUSD, "spent_day": d, "spent_month": m,
-			"warning_pct": caps.WarningPct, "warning": s.Budget.Warning(), "keys": caps.Keys, "combos": caps.Combos}
+			"strict": s.Router.StrictBudget(), "warning_pct": caps.WarningPct, "warning": s.Budget.Warning(), "keys": caps.Keys, "combos": caps.Combos}
 	}
 	writeJSON(w, map[string]any{
 		"budget": bud, "total": total, "targets": summary, "providers": provs,
@@ -271,6 +271,10 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
 // test sends one short prompt through a combo (or provider/model) so the
 // router can be checked without a client key.
 func (s *Server) test(w http.ResponseWriter, r *http.Request) {
+	if s.Router.StrictBudget() {
+		writeErr(w, 403, "admin test is disabled in strict budget mode; use an authenticated /v1 request")
+		return
+	}
 	var in struct {
 		Model  string `json:"model"`
 		Prompt string `json:"prompt"`

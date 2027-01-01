@@ -17,6 +17,7 @@ import (
 )
 
 type Guard struct {
+	Ledger  *Ledger // non-nil in strict mode; immutable after startup
 	Store   store.Store
 	Daily   float64 // USD per UTC day, 0 = no cap
 	Monthly float64 // USD per UTC month, 0 = no cap
@@ -50,7 +51,7 @@ func (g *Guard) Enabled() bool {
 		return false
 	}
 	c := g.Caps()
-	return c.DailyUSD > 0 || c.MonthlyUSD > 0 || len(c.Keys) > 0 || len(c.Combos) > 0
+	return g.Ledger != nil || c.DailyUSD > 0 || c.MonthlyUSD > 0 || len(c.Keys) > 0 || len(c.Combos) > 0
 }
 
 // Caps returns an independent snapshot safe for concurrent reload and admin reads.
@@ -78,6 +79,9 @@ func cloneLimits(src map[string]config.Limit) map[string]config.Limit {
 // per-combo month spend. Results are cached for a few seconds so a busy
 // router does not rescan the log on every request.
 func (g *Guard) Spend() (day, month float64) {
+	if g.Ledger != nil {
+		return g.Ledger.Spend(g.now())
+	}
 	d, m, _, _ := g.spendAll()
 	return d, m
 }
@@ -207,7 +211,28 @@ func (g *Guard) Warning() string {
 	if pct == 0 {
 		pct = 80
 	}
-	d, m, perKey, perCmb := g.spendAll()
+	var d, m float64
+	var perKey, perCmb map[string]config.Limit
+	if g.Ledger != nil {
+		l := g.Ledger
+		l.mu.Lock()
+		now := g.now()
+		glob, _, _ := l.totals(now, "")
+		d, m = float64(glob.day)/units, float64(glob.month)/units
+		perKey, perCmb = map[string]config.Limit{}, map[string]config.Limit{}
+		for id := range c.Keys {
+			_, k, _ := l.totals(now, id)
+			perKey[id] = config.Limit{DailyUSD: float64(k.day) / units, MonthlyUSD: float64(k.month) / units}
+		}
+		for name := range c.Combos {
+			_, _, cs := l.totals(now, "", name)
+			v := cs[name]
+			perCmb[name] = config.Limit{DailyUSD: float64(v.day) / units, MonthlyUSD: float64(v.month) / units}
+		}
+		l.mu.Unlock()
+	} else {
+		d, m, perKey, perCmb = g.spendAll()
+	}
 	over := func(limit, spent float64, what string) string {
 		if limit > 0 && spent >= limit*pct/100 {
 			return fmt.Sprintf("%s is at %.0f%% of its $%.2f cap ($%.2f spent)", what, spent/limit*100, limit, spent)
