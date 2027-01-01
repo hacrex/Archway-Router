@@ -3,6 +3,8 @@
   "data_dir": "./data",
   "retries": 1,
   "strict_budget": false,
+  "require_known_capabilities": false,
+  "model_capabilities": {},
   "first_byte_timeout_sec": 60,
   "response_idle_timeout_sec": 120,
   "breaker": {
@@ -43,6 +45,7 @@
     },
     {
       "name": "ollama",
+      "execution": "local",
       "base_url": "http://127.0.0.1:11434/v1",
       "max_concurrent": 1
     }

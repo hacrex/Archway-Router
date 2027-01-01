@@ -63,6 +63,7 @@ func (s *Server) Handler() http.Handler {
 		w.Write([]byte("ok\n"))
 	})
 	mux.HandleFunc("GET /v1/models", s.withAuth(s.models))
+	mux.HandleFunc("GET /v1/archway/capabilities", s.withAuth(s.capabilities))
 	mux.HandleFunc("POST /v1/chat/completions", s.withAuth(s.chat))
 	mux.HandleFunc("POST /v1/responses", s.withAuth(s.responses))
 	mux.HandleFunc("POST /v1/embeddings", s.withAuth(s.embeddings))
@@ -147,6 +148,27 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }
 
+// capabilities is additive and does not change the OpenAI model-list schema.
+func (s *Server) capabilities(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	name := r.URL.Query().Get("model")
+	if name == "" {
+		writeErr(w, http.StatusBadRequest, "invalid_request_error", "model query parameter required")
+		return
+	}
+	if !k.Allows(name) {
+		writeErr(w, http.StatusForbidden, "permission_denied", "this key may not use that model")
+		return
+	}
+	profile, ok := s.Router.DescribeRoute(name)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model or combo")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(profile)
+}
+
 func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	start := time.Now()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -213,6 +235,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
 			writeErr(w, rec.Status, "budget_unavailable", err.Error())
+		case errors.Is(err, router.ErrCapability):
+			rec.Status = http.StatusBadRequest
+			writeErr(w, rec.Status, "unsupported_capability", err.Error())
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
@@ -327,6 +352,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
 			writeErr(w, rec.Status, "budget_unavailable", err.Error())
+		case errors.Is(err, router.ErrCapability):
+			rec.Status = http.StatusBadRequest
+			writeErr(w, rec.Status, "unsupported_capability", err.Error())
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
@@ -436,6 +464,9 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
 			writeErr(w, rec.Status, "budget_unavailable", err.Error())
+		case errors.Is(err, router.ErrCapability):
+			rec.Status = http.StatusBadRequest
+			writeErr(w, rec.Status, "unsupported_capability", err.Error())
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())

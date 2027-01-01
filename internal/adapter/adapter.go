@@ -8,9 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
-	"sort"
 	"strings"
 )
 
@@ -148,43 +146,14 @@ func (a *Anthropic) Do(ctx context.Context, r Request) (*http.Response, error) {
 // compatibility layer and Ollama). Gemini prefixes ids with "models/", which
 // is stripped because its chat endpoint expects the bare name.
 func (a *OpenAI) Models(ctx context.Context, baseURL, key string) ([]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/models", nil)
+	list, err := a.ListModels(ctx, baseURL, key)
 	if err != nil {
 		return nil, err
 	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	ids := make([]string, 0, len(list))
+	for _, m := range list {
+		ids = append(ids, m.ID)
 	}
-	resp, err := a.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("provider returned HTTP %d for /models", resp.StatusCode)
-	}
-	var out struct {
-		Data *[]struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out); err != nil {
-		return nil, fmt.Errorf("provider /models is not OpenAI-style JSON: %w", err)
-	}
-	if out.Data == nil {
-		return nil, fmt.Errorf("provider /models response has no data list")
-	}
-	ids := make([]string, 0, len(*out.Data))
-	for _, d := range *out.Data {
-		if id := strings.TrimPrefix(d.ID, "models/"); id != "" {
-			ids = append(ids, id)
-		}
-		if len(ids) >= 3000 {
-			break
-		}
-	}
-	sort.Strings(ids)
 	return ids, nil
 }
 

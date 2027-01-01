@@ -25,3 +25,21 @@ func TestDetectFindsOnlyRealModelServers(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 }
+
+func TestDetectRefusesRedirect(t *testing.T) {
+	hit := make(chan struct{}, 1)
+	to := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case hit <- struct{}{}:
+		default:
+		}
+		w.Write([]byte(`{"data":[{"id":"m"}]}`))
+	}))
+	defer to.Close()
+	from := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, to.URL, 302) }))
+	defer from.Close()
+	got := Detect(context.Background(), []Probe{{"redirect", from.URL}, {"not-loopback", "http://example.invalid"}})
+	if len(got) != 0 || len(hit) != 0 {
+		t.Fatalf("redirect followed: %+v", got)
+	}
+}

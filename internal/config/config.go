@@ -32,7 +32,8 @@ func (t Target) String() string { return t.Provider + "/" + t.Model }
 
 type Provider struct {
 	Name          string   `json:"name"`
-	Type          string   `json:"type"` // openai, anthropic or gemini
+	Execution     string   `json:"execution,omitempty"` // operator-declared local, cloud, or unknown
+	Type          string   `json:"type"`                // openai, anthropic or gemini
 	BaseURL       string   `json:"base_url"`
 	KeyEnvs       []string `json:"key_envs"` // env var names, tried in order (key 1, key 2, ...)
 	RPM           int      `json:"rpm"`      // 0 = unlimited
@@ -153,7 +154,9 @@ type Config struct {
 	// the pricing table, so only priced targets count toward it.
 	Budget Budget `json:"budget"`
 	// StrictBudget is startup-only and preserves legacy soft caps when false.
-	StrictBudget bool `json:"strict_budget,omitempty"`
+	StrictBudget             bool                         `json:"strict_budget,omitempty"`
+	ModelCapabilities        map[string]ModelCapabilities `json:"model_capabilities,omitempty"`
+	RequireKnownCapabilities bool                         `json:"require_known_capabilities,omitempty"`
 	// Aliases map a model name a client sends to a combo (or provider/model).
 	// "*" matches any run of characters: {"claude-opus-*": "smart", "claude-*haiku*": "fast"}.
 	Aliases map[string]string `json:"aliases"`
@@ -246,6 +249,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate provider %q", p.Name)
 		}
 		provs[p.Name] = true
+		if p.Execution != "" && p.Execution != "local" && p.Execution != "cloud" && p.Execution != "unknown" {
+			return fmt.Errorf("config: provider %q: invalid execution classification", p.Name)
+		}
 		if p.Type != "openai" && p.Type != "anthropic" && p.Type != "gemini" {
 			return fmt.Errorf("config: provider %q: unsupported type %q", p.Name, p.Type)
 		}
@@ -253,6 +259,9 @@ func (c *Config) Validate() error {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
 			return fmt.Errorf("config: provider %q: base_url must be an absolute http(s) URL without credentials, query or fragment", p.Name)
 		}
+	}
+	if err := c.validateCapabilities(provs); err != nil {
+		return err
 	}
 	for k, pr := range c.Pricing {
 		i := strings.Index(k, "/")

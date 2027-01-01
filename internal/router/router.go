@@ -24,6 +24,7 @@ import (
 )
 
 var ErrNoCombo = errors.New("unknown model or combo")
+var ErrCapability = errors.New("unsupported model capability")
 
 // Payload carries one client request through the router. Body holds the
 // request in the format named by Kind. Anthropic optionally holds the same
@@ -48,13 +49,14 @@ func (e *AllFailedError) Error() string {
 }
 
 type Provider struct {
-	Name    string
-	BaseURL string
-	Kind    adapter.Kind // openai or anthropic
-	Adapter adapter.Adapter
-	Keys    *KeyPool
-	Limiter *Limiter
-	Quota   *Quota
+	Name      string
+	Execution string
+	BaseURL   string
+	Kind      adapter.Kind // openai or anthropic
+	Adapter   adapter.Adapter
+	Keys      *KeyPool
+	Limiter   *Limiter
+	Quota     *Quota
 }
 
 type Combo struct {
@@ -83,22 +85,24 @@ type Options struct {
 }
 
 type Router struct {
-	hmu          sync.Mutex // guards health
-	health       map[string]*provHealth
-	mu           sync.RWMutex // guards providers, combos, retries, ttfb, pricing (swapped by Reload)
-	now          func() time.Time
-	providers    map[string]*Provider
-	combos       map[string]*Combo
-	breaker      *Breaker
-	locks        *lockout
-	retries      int
-	ttfb         time.Duration
-	idle         time.Duration
-	sleep        func(time.Duration)
-	pricing      map[string]config.Price
-	aliases      []aliasRule
-	lats         *latencyTracker
-	strictBudget bool
+	hmu                      sync.Mutex // guards health
+	health                   map[string]*provHealth
+	mu                       sync.RWMutex // guards providers, combos, retries, ttfb, pricing (swapped by Reload)
+	now                      func() time.Time
+	providers                map[string]*Provider
+	combos                   map[string]*Combo
+	breaker                  *Breaker
+	locks                    *lockout
+	retries                  int
+	ttfb                     time.Duration
+	idle                     time.Duration
+	sleep                    func(time.Duration)
+	pricing                  map[string]config.Price
+	aliases                  []aliasRule
+	lats                     *latencyTracker
+	strictBudget             bool
+	modelCapabilities        map[string]config.ModelCapabilities
+	requireKnownCapabilities bool
 }
 
 func New(cfg *config.Config, opt Options) *Router {
@@ -140,7 +144,7 @@ func (r *Router) Reload(cfg *config.Config) {
 		} else if p.Type == "gemini" {
 			kind = adapter.KindGemini
 		}
-		np := &Provider{Name: p.Name, BaseURL: p.BaseURL, Kind: kind}
+		np := &Provider{Name: p.Name, BaseURL: p.BaseURL, Kind: kind, Execution: p.Execution}
 		if old := r.providers[p.Name]; old != nil {
 			old.Keys.SetKeys(p.Keys())
 			old.Limiter.SetLimits(p.RPM, p.MaxConcurrent)
@@ -177,6 +181,16 @@ func (r *Router) Reload(cfg *config.Config) {
 	}
 	r.pricing = cfg.Pricing
 	r.aliases = buildAliases(cfg.Aliases)
+	r.requireKnownCapabilities = cfg.RequireKnownCapabilities
+	r.modelCapabilities = make(map[string]config.ModelCapabilities, len(cfg.ModelCapabilities))
+	for k, m := range cfg.ModelCapabilities {
+		features := make(map[string]string, len(m.Features))
+		for f, v := range m.Features {
+			features[f] = v
+		}
+		m.Features = features
+		r.modelCapabilities[k] = m
+	}
 }
 
 func (r *Router) prov(name string) *Provider {
@@ -387,7 +401,9 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	}
 	var reasons []string
 	var denied error
-	for _, t := range combo.Strategy.Order(combo.Targets) {
+	capabilitySkips := 0
+	ordered := combo.Strategy.Order(combo.Targets)
+	for _, t := range ordered {
 		p := r.prov(t.Provider)
 		if p == nil {
 			reasons = append(reasons, t.String()+": provider removed")
@@ -411,15 +427,23 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 			if pl.Anthropic != nil {
 				body, kind = pl.Anthropic, adapter.KindAnthropic
 			} else {
+				capabilitySkips++
 				reasons = append(reasons, t.String()+": provider needs the Anthropic format")
 				continue
 			}
 		case pl.Kind == adapter.KindAnthropic:
+			capabilitySkips++
 			reasons = append(reasons, t.String()+": provider does not accept the Anthropic format")
+			continue
+		}
+		if err := r.checkCapability(p, t, kind, body); err != nil {
+			capabilitySkips++
+			reasons = append(reasons, t.String()+": "+err.Error())
 			continue
 		}
 		if p.Kind == adapter.KindGemini {
 			if err := adapter.GeminiCapability(kind, body); err != nil {
+				capabilitySkips++
 				reasons = append(reasons, t.String()+": "+err.Error())
 				continue
 			}
@@ -454,6 +478,9 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	}
 	if denied != nil {
 		return nil, denied
+	}
+	if capabilitySkips == len(ordered) && capabilitySkips > 0 {
+		return nil, fmt.Errorf("%w: %s", ErrCapability, strings.Join(reasons, "; "))
 	}
 	return nil, &AllFailedError{Reasons: reasons}
 }
@@ -881,23 +908,6 @@ func (r *Router) providerState(name string) (state, lastOK, lastIssue, lastIssue
 		state = "untested"
 	}
 	return state, lastOK, lastIssue, lastIssueAt
-}
-
-// Models asks a provider which models it offers, using one of its keys.
-func (r *Router) Models(ctx context.Context, provider string) ([]string, error) {
-	p := r.prov(provider)
-	if p == nil {
-		return nil, fmt.Errorf("unknown provider %q", provider)
-	}
-	oa, ok := r.adapterOf(p).(*adapter.OpenAI)
-	if !ok {
-		return nil, errors.New("this provider type cannot list models")
-	}
-	_, key, ok := p.Keys.Pick()
-	if !ok {
-		return nil, errors.New("no usable key (none configured, or all cooling down)")
-	}
-	return oa.Models(ctx, p.BaseURL, key)
 }
 
 // strictRequestBounds rejects explicit output requests outside the trusted aggregate

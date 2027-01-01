@@ -87,3 +87,25 @@ func TestNewAdapterMapsGemini(t *testing.T) {
 		t.Fatal("NewAdapter(KindGemini) did not return a Gemini adapter")
 	}
 }
+
+func TestGeminiGenerationLimitsFinishAndMissingUsage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		for _, s := range []string{`"maxOutputTokens":12`, `"topP":0.5`, `"stopSequences":["end"]`} {
+			if !strings.Contains(string(b), s) {
+				t.Errorf("missing %s in %s", s, b)
+			}
+		}
+		io.WriteString(w, `{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"thought":true,"text":"hidden"},{"text":"answer"}]}}],"usageMetadata":{"promptTokenCount":3}}`)
+	}))
+	defer srv.Close()
+	resp, err := NewGemini().Do(context.Background(), Request{BaseURL: srv.URL, Kind: KindOpenAI, Body: []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":12,"top_p":0.5,"stop":"end"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if !strings.Contains(string(b), `"finish_reason":"length"`) || !strings.Contains(string(b), `"content":"answer"`) || strings.Contains(string(b), "hidden") || strings.Contains(string(b), `"usage"`) {
+		t.Fatalf("%s", b)
+	}
+}

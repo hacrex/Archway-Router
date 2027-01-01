@@ -507,10 +507,14 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("provider")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	ids, err := s.Router.Models(ctx, name)
+	catalog, err := s.Router.ModelCatalog(ctx, name)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"provider": name, "models": ids})
+	ids := make([]string, 0, len(catalog))
+	for _, m := range catalog {
+		ids = append(ids, m.ID)
+	}
+	writeJSON(w, map[string]any{"provider": name, "models": ids, "catalog": catalog})
 }

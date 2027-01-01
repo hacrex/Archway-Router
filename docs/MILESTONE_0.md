@@ -21,12 +21,17 @@ The newly bounded idle wait affects intentionally idle streams; set response_idl
 - Implemented opt-in durable per-attempt reservations and pricing states, global/key/combo caps, restart recovery, conservative usage settlement and offline reconciliation. Existing configs default to legacy accounting. See [Strict budgeting](STRICT_BUDGET.md) for assumptions and operational limits.
 - Added concurrency, retry, recovery, missing-usage, corruption, lock, and endpoint regression tests.
 
+## Third tranche — B04 provider capability engine
+
+- Added model capability profiles, explicit known/unknown policy, pre-dispatch request feature filtering, authenticated client capability metadata, and enriched admin discovery across OpenAI-compatible, native Anthropic and native Gemini providers.
+- Native Gemini plain-text generation and conservative usage handling improved. Unsupported translations now surface a capability error when no compatible target exists. See [Model capabilities](MODEL_CAPABILITIES.md).
+
 ## Remaining Milestone 0 gates
 
 - B01: extend baseline into explicit golden fixtures for every API, CLI and Docker invocation.
 - B02: complete stream terminal-event validation and health semantics (first byte versus complete); explicit absolute request deadlines; additional fault and race tests.
 - B03 follow-up: provider tariff/ceiling certification, journal retention/compaction, billing reconciliation automation and cross-platform runtime CI. Legacy JSONL accounting remains NOT a hard concurrent spending limit.
-- B04: full native provider capability registry, complete Gemini streaming/multipart/tool behavior or explicit public API capability error, missing-usage confidence and cross-provider parity.
+- B04 follow-up: live provider integration tests, automatic model capability verification, exact input/modality token accounting and full native Gemini streaming/multimodal/tool parity. Core registry and explicit unsupported-capability path are implemented.
 - B05: DNS/IP and egress policy (including DNS rebinding, proxies, private-mode runtime verification), key file multi-process writer hardening.
 - B06: dependency license and provenance policies and SBOM generation/verification, release gates.
 - Windows/macOS CI and existing release workflows must remain green. No desktop dependencies or GUI work in this tranche.

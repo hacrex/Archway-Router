@@ -26,6 +26,12 @@ type usageFields struct {
 	Output        *int64 `json:"output_tokens"`
 	CacheCreation *int64 `json:"cache_creation_input_tokens"`
 	CacheRead     *int64 `json:"cache_read_input_tokens"`
+	PromptDetails *struct {
+		Cached *int64 `json:"cached_tokens"`
+	} `json:"prompt_tokens_details"`
+	InputDetails *struct {
+		Cached *int64 `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
 }
 
 // usageObj covers both the chat completions usage shape (prompt_tokens and
@@ -172,7 +178,7 @@ func (u *usageTap) set(b []byte) {
 	}
 	// Cache charges have a different tariff; strict settlement must retain full
 	// configured reservation unless the operator reconciles actual billing.
-	if f.CacheCreation != nil || f.CacheRead != nil {
+	if f.CacheCreation != nil || f.CacheRead != nil || (f.PromptDetails != nil && f.PromptDetails.Cached != nil && *f.PromptDetails.Cached != 0) || (f.InputDetails != nil && f.InputDetails.Cached != nil && *f.InputDetails.Cached != 0) {
 		u.invalid = true
 	}
 }

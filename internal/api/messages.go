@@ -93,6 +93,8 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			rec.Status = http.StatusPaymentRequired
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
+		case errors.Is(err, router.ErrCapability):
+			rec.Status = http.StatusBadRequest
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 		case errors.Is(err, context.Canceled):
