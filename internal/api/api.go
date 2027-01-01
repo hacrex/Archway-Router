@@ -443,7 +443,20 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 	}
 	h.Set("X-Archway-Target", rec.Target)
 	w.WriteHeader(out.Resp.StatusCode)
-	if _, err := io.Copy(w, out.Resp.Body); err != nil && r.Context().Err() == nil {
+	var src io.Reader = out.Resp.Body
+	var tap *usageTap
+	if out.Resp.StatusCode/100 == 2 {
+		tap = &usageTap{}
+		src = io.TeeReader(src, tap)
+	}
+	n, err := io.Copy(w, src)
+	rec.Bytes = n
+	if tap != nil {
+		rec.TokensIn, rec.TokensOut = tap.Result()
+		rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
+		s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+	}
+	if err != nil && r.Context().Err() == nil {
 		rec.Err = "stream interrupted: " + err.Error()
 	}
 }

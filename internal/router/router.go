@@ -74,7 +74,7 @@ type Outcome struct {
 
 type Options struct {
 	Now   func() time.Time
-	Sleep func(time.Duration) // nil = time.Sleep; tests pass a no-op
+	Sleep func(time.Duration) // nil = cancellable backoff; tests pass a no-op
 }
 
 type Router struct {
@@ -88,6 +88,7 @@ type Router struct {
 	locks     *lockout
 	retries   int
 	ttfb      time.Duration
+	idle      time.Duration
 	sleep     func(time.Duration)
 	pricing   map[string]config.Price
 	aliases   []aliasRule
@@ -100,9 +101,7 @@ func New(cfg *config.Config, opt Options) *Router {
 		now = time.Now
 	}
 	sleep := opt.Sleep
-	if sleep == nil {
-		sleep = time.Sleep
-	}
+	// A nil sleep uses cancellable backoff; tests can inject a no-op.
 	r := &Router{
 		now:       now,
 		health:    map[string]*provHealth{},
@@ -165,6 +164,10 @@ func (r *Router) Reload(cfg *config.Config) {
 	r.providers, r.combos = provs, combos
 	r.retries = cfg.Retries
 	r.ttfb = time.Duration(cfg.FirstByteTimeoutSec) * time.Second
+	r.idle = time.Duration(cfg.ResponseIdleTimeoutSec) * time.Second
+	if r.idle == 0 {
+		r.idle = 120 * time.Second
+	}
 	r.pricing = cfg.Pricing
 	r.aliases = buildAliases(cfg.Aliases)
 }
@@ -175,10 +178,10 @@ func (r *Router) prov(name string) *Provider {
 	return r.providers[name]
 }
 
-func (r *Router) settings() (int, time.Duration) {
+func (r *Router) settings() (int, time.Duration, time.Duration) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return r.retries, r.ttfb
+	return r.retries, r.ttfb, r.idle
 }
 
 // SetAdapter swaps a provider's adapter (tests, future adapters). It takes the
@@ -278,9 +281,7 @@ func (r *Router) AcceptsKind(name string, kind adapter.Kind) bool {
 // TrimTokens returns the configured max estimated input tokens for the named
 // combo, and whether trimming is enabled.
 func (r *Router) TrimTokens(name string) (int, bool) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	if c, ok := r.combos[name]; ok && c.TrimTokens > 0 {
+	if c, ok := r.Resolve(name); ok && c.TrimTokens > 0 {
 		return c.TrimTokens, true
 	}
 	return 0, false
@@ -382,10 +383,6 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 			reasons = append(reasons, t.String()+": daily quota exhausted")
 			continue
 		}
-		if !r.breaker.Allow(p.Name) {
-			reasons = append(reasons, t.String()+": circuit open")
-			continue
-		}
 		if pl.SkipPriced && r.Priced(t) {
 			reasons = append(reasons, t.String()+": paid target skipped (budget cap reached)")
 			continue
@@ -401,6 +398,16 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 			}
 		case pl.Kind == adapter.KindAnthropic:
 			reasons = append(reasons, t.String()+": provider does not accept the Anthropic format")
+			continue
+		}
+		if p.Kind == adapter.KindGemini {
+			if err := adapter.GeminiCapability(kind, body); err != nil {
+				reasons = append(reasons, t.String()+": "+err.Error())
+				continue
+			}
+		}
+		if !r.breaker.Allow(p.Name) {
+			reasons = append(reasons, t.String()+": circuit open")
 			continue
 		}
 		b, err := rewriteModel(body, t.Model)
@@ -425,7 +432,7 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 }
 
 func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind, reasoningEffort string) (*Outcome, error) {
-	retries, ttfb := r.settings()
+	retries, ttfb, idle := r.settings()
 	attempts := p.Keys.Len() + retries
 	if attempts < 1 {
 		attempts = 1
@@ -449,7 +456,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			r.breaker.Neutral(p.Name)
 			return nil, err
 		}
-		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, kind, reasoningEffort)
+		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, idle, kind, reasoningEffort)
 		if err != nil {
 			release()
 			if ctx.Err() != nil {
@@ -459,7 +466,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			r.breaker.Failure(p.Name)
 			r.noteErr(p.Name, err.Error())
 			last = err
-			r.backoff(i)
+			r.backoff(ctx, i)
 			continue
 		}
 		now := r.now()
@@ -472,7 +479,12 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			r.breaker.Success(p.Name)
 			r.noteOK(p.Name)
 			p.Quota.Add(1, 0)
-			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
+			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}, onReadError: func(err error) {
+				if ctx.Err() == nil {
+					r.breaker.Failure(p.Name)
+					r.noteErr(p.Name, err.Error())
+				}
+			}}
 			return &Outcome{Resp: resp, Target: t}, nil
 		case code == http.StatusTooManyRequests:
 			p.Keys.Cooldown(idx, retryAfter(resp, now))
@@ -487,18 +499,18 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 		case code == http.StatusNotFound:
 			r.locks.Lock(t, 5*time.Minute)
 			r.breaker.Neutral(p.Name)
-			drain(resp)
 			cancel()
+			resp.Body.Close()
 			release()
 			return nil, errors.New("model not found upstream (locked out 5m)")
 		case code >= 500:
 			r.breaker.Failure(p.Name)
 			last = fmt.Errorf("upstream %d", code)
 			r.noteErr(p.Name, last.Error())
-			drain(resp)
 			cancel()
+			resp.Body.Close()
 			release()
-			r.backoff(i)
+			r.backoff(ctx, i)
 			continue
 		default:
 			// Other 4xx are the client's problem: pass them through unchanged.
@@ -506,8 +518,8 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
 			return &Outcome{Resp: resp, Target: t}, nil
 		}
-		drain(resp)
 		cancel()
+		resp.Body.Close()
 		release()
 	}
 	return nil, last
@@ -516,7 +528,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 // attempt performs one upstream call. For 2xx it waits for the first body
 // byte (bounded by the first-byte timeout) so a dead stream can still fall
 // back. The returned cancel must be called when the body is finished.
-func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb time.Duration, kind adapter.Kind, reasoningEffort string) (*http.Response, context.CancelFunc, error) {
+func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb, idle time.Duration, kind adapter.Kind, reasoningEffort string) (*http.Response, context.CancelFunc, error) {
 	actx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(ttfb, cancel)
 	resp, err := r.adapterOf(p).Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind, ReasoningEffort: reasoningEffort})
@@ -538,21 +550,52 @@ func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []by
 			io.Closer
 		}{br, resp.Body}
 	}
-	timer.Stop()
+	if !timer.Stop() {
+		cancel()
+		resp.Body.Close()
+		return nil, nil, context.DeadlineExceeded
+	}
+	resp.Body = &idleBody{ReadCloser: resp.Body, idle: idle, cancel: cancel}
 	return resp, cancel, nil
 }
 
-func (r *Router) backoff(i int) {
-	d := 100 * time.Millisecond << uint(i)
-	if d > 2*time.Second {
-		d = 2 * time.Second
+func (r *Router) backoff(ctx context.Context, i int) {
+	d := 2 * time.Second
+	if i < 5 {
+		d = 100 * time.Millisecond << uint(i)
 	}
-	r.sleep(d)
+	if r.sleep != nil {
+		r.sleep(d)
+		return
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 
-func drain(resp *http.Response) {
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-	resp.Body.Close()
+// idleBody bounds each blocked upstream network read without imposing a
+// total duration on healthy streams. Cancellation propagates to the transport.
+type idleBody struct {
+	io.ReadCloser
+	idle   time.Duration
+	cancel context.CancelFunc
+}
+
+func (b *idleBody) Read(p []byte) (int, error) {
+	if b.idle <= 0 {
+		return b.ReadCloser.Read(p)
+	}
+	fired := make(chan struct{})
+	timer := time.AfterFunc(b.idle, func() { b.cancel(); close(fired) })
+	n, err := b.ReadCloser.Read(p)
+	if !timer.Stop() {
+		<-fired
+		return n, context.DeadlineExceeded
+	}
+	return n, err
 }
 
 // retryAfter picks how long to cool a rate-limited key: the Retry-After
@@ -577,8 +620,18 @@ func retryAfter(resp *http.Response, now time.Time) time.Duration {
 
 type respBody struct {
 	io.ReadCloser
-	after []func()
-	once  sync.Once
+	after       []func()
+	once        sync.Once
+	readErrOnce sync.Once
+	onReadError func(error)
+}
+
+func (b *respBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && err != io.EOF && b.onReadError != nil {
+		b.readErrOnce.Do(func() { b.onReadError(err) })
+	}
+	return n, err
 }
 
 func (b *respBody) Close() error {

@@ -367,7 +367,11 @@ func (q *Quota) Usage() (int, int64) {
 }
 
 // Limits returns the configured daily limits (0 = unlimited).
-func (q *Quota) Limits() (int, int64) { return q.maxReq, q.maxTok }
+func (q *Quota) Limits() (int, int64) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.maxReq, q.maxTok
+}
 
 // Inflight returns the number of requests currently using the provider.
 func (l *Limiter) Inflight() int {

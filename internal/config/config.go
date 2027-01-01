@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -111,13 +112,14 @@ type Breaker struct {
 }
 
 type Config struct {
-	Listen              string     `json:"listen"`
-	DataDir             string     `json:"data_dir"`
-	Retries             int        `json:"retries"`
-	FirstByteTimeoutSec int        `json:"first_byte_timeout_sec"`
-	Breaker             Breaker    `json:"breaker"`
-	Providers           []Provider `json:"providers"`
-	Combos              []Combo    `json:"combos"`
+	Listen                 string     `json:"listen"`
+	DataDir                string     `json:"data_dir"`
+	Retries                int        `json:"retries"`
+	FirstByteTimeoutSec    int        `json:"first_byte_timeout_sec"`
+	ResponseIdleTimeoutSec int        `json:"response_idle_timeout_sec,omitempty"`
+	Breaker                Breaker    `json:"breaker"`
+	Providers              []Provider `json:"providers"`
+	Combos                 []Combo    `json:"combos"`
 	// Pricing is keyed "provider/model". Missing entries cost 0 (free tier).
 	Pricing map[string]Price `json:"pricing"`
 	// Budget stops spending once a daily or monthly USD cap is reached. It uses
@@ -172,6 +174,9 @@ func (c *Config) ApplyDefaults() {
 	if c.FirstByteTimeoutSec == 0 {
 		c.FirstByteTimeoutSec = 60
 	}
+	if c.ResponseIdleTimeoutSec == 0 {
+		c.ResponseIdleTimeoutSec = 120
+	}
 	if c.Breaker.Threshold == 0 {
 		c.Breaker.Threshold = 3
 	}
@@ -200,6 +205,9 @@ func (c *Config) ApplyDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if c.ResponseIdleTimeoutSec < 0 || c.FirstByteTimeoutSec < 0 {
+		return fmt.Errorf("config: timeout values cannot be negative")
+	}
 	provs := map[string]bool{}
 	for _, p := range c.Providers {
 		if p.Name == "" || strings.Contains(p.Name, "/") {
@@ -212,8 +220,9 @@ func (c *Config) Validate() error {
 		if p.Type != "openai" && p.Type != "anthropic" && p.Type != "gemini" {
 			return fmt.Errorf("config: provider %q: unsupported type %q", p.Name, p.Type)
 		}
-		if !strings.HasPrefix(p.BaseURL, "http://") && !strings.HasPrefix(p.BaseURL, "https://") {
-			return fmt.Errorf("config: provider %q: base_url must be http(s)", p.Name)
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+			return fmt.Errorf("config: provider %q: base_url must be an absolute http(s) URL without credentials, query or fragment", p.Name)
 		}
 	}
 	for k, pr := range c.Pricing {

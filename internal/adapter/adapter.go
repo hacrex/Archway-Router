@@ -45,7 +45,7 @@ type OpenAI struct {
 
 func NewOpenAI() *OpenAI {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	return &OpenAI{Client: &http.Client{Transport: tr}} // no overall timeout: streams are long-lived
+	return &OpenAI{Client: &http.Client{Transport: tr, CheckRedirect: sameOriginRedirect}} // no overall timeout: streams are long-lived
 }
 
 func (a *OpenAI) Do(ctx context.Context, r Request) (*http.Response, error) {
@@ -126,7 +126,7 @@ type Anthropic struct {
 
 func NewAnthropic() *Anthropic {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	return &Anthropic{Client: &http.Client{Transport: tr}}
+	return &Anthropic{Client: &http.Client{Transport: tr, CheckRedirect: sameOriginRedirect}}
 }
 
 func (a *Anthropic) Do(ctx context.Context, r Request) (*http.Response, error) {
@@ -186,6 +186,18 @@ func (a *OpenAI) Models(ctx context.Context, baseURL, key string) ([]string, err
 	}
 	sort.Strings(ids)
 	return ids, nil
+}
+
+// sameOriginRedirect permits normal path redirects but prevents forwarding
+// prompt bodies or provider credentials to a different origin.
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return fmt.Errorf("too many upstream redirects")
+	}
+	if len(via) > 0 && (req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
+		return fmt.Errorf("cross-origin upstream redirect refused")
+	}
+	return nil
 }
 
 // NewAdapter creates an adapter for the given provider type.

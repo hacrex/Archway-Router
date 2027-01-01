@@ -156,8 +156,9 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	var bud map[string]any
 	if s.Budget.Enabled() {
 		d, m := s.Budget.Spend()
-		bud = map[string]any{"daily_usd": s.Budget.Daily, "monthly_usd": s.Budget.Monthly, "spent_day": d, "spent_month": m,
-			"warning_pct": s.Budget.WarningPct, "warning": s.Budget.Warning(), "keys": s.Budget.KeyCaps, "combos": s.Budget.ComboCaps}
+		caps := s.Budget.Caps()
+		bud = map[string]any{"daily_usd": caps.DailyUSD, "monthly_usd": caps.MonthlyUSD, "spent_day": d, "spent_month": m,
+			"warning_pct": caps.WarningPct, "warning": s.Budget.Warning(), "keys": caps.Keys, "combos": caps.Combos}
 	}
 	writeJSON(w, map[string]any{
 		"budget": bud, "total": total, "targets": summary, "providers": provs,

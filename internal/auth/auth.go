@@ -153,7 +153,10 @@ func (k *Keys) Authenticate(token string) (*Key, bool) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	_ = k.reload(false)
+	// A malformed or unreadable key file must not keep revoked credentials valid.
+	if err := k.reload(true); err != nil {
+		return nil, false
+	}
 	h := hash(token)
 	for i := range k.keys {
 		if k.keys[i].Hash == h && !k.keys[i].Revoked {

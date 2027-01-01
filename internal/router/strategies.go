@@ -218,7 +218,7 @@ func (r *Router) autoCombo(name string) (*Combo, bool) {
 		for _, t := range r.combos[n].Targets {
 			if k := t.String(); !seen[k] && r.providers[t.Provider] != nil {
 				seen[k] = true
-				ts = append(ts, config.Target{Provider: t.Provider, Model: t.Model})
+				ts = append(ts, t)
 			}
 		}
 	}
