@@ -45,7 +45,7 @@ const usage = `archway <command> [flags]
   ledger reconcile -id ID -actual-usd AMOUNT
                             settle using verified billing (gateway stopped)
   stats [-since 24h]        requests, errors, tokens, cost per target, and quota use today
-  keys create -name NAME    create a client key (printed once) [-combos a,b]
+  keys create -name NAME    create a client key (printed once) [-combos a,b] [-providers p,q] [-network-policy local_only|cloud_only|hybrid]
   keys list                 list client keys
   keys revoke ID            revoke a client key
 
@@ -294,6 +294,8 @@ func keys(args []string) error {
 	fs := flag.NewFlagSet("keys "+sub, flag.ExitOnError)
 	name := fs.String("name", "", "key name (create)")
 	combos := fs.String("combos", "", "comma-separated allowed combos (create); empty = all")
+	providers := fs.String("providers", "", "comma-separated allowed providers (create); empty = all")
+	mode := fs.String("network-policy", "", "client network policy (create)")
 	cfg, err := loadCfg(fs, rest)
 	if err != nil {
 		return err
@@ -311,7 +313,11 @@ func keys(args []string) error {
 		if *combos != "" {
 			allowed = strings.Split(*combos, ",")
 		}
-		token, k, err := ks.Create(*name, allowed)
+		var allowedP []string
+		if *providers != "" {
+			allowedP = strings.Split(*providers, ",")
+		}
+		token, k, err := ks.CreateScoped(*name, allowed, allowedP, *mode)
 		if err != nil {
 			return err
 		}
@@ -322,7 +328,7 @@ func keys(args []string) error {
 			return err
 		}
 		for _, k := range list {
-			fmt.Printf("%s  %-16s revoked=%v combos=%v created=%s\n", k.ID, k.Name, k.Revoked, k.AllowedCombos, k.Created.Format(time.RFC3339))
+			fmt.Printf("%s  %-16s revoked=%v combos=%v providers=%v network_policy=%s created=%s\n", k.ID, k.Name, k.Revoked, k.AllowedCombos, k.AllowedProviders, k.NetworkPolicy, k.Created.Format(time.RFC3339))
 		}
 	case "revoke":
 		if fs.NArg() != 1 {

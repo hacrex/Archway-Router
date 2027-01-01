@@ -125,6 +125,7 @@ Content-Security-Policy, and every call needs the token.
 - **Attempt trail.** On the Requests page, Details shows every target tried for a request and why it moved on (for example `flaky/m: key 1 rate limited (429)` then `solid/m: ok`).
 - **Honest provider status.** untested, healthy, degraded, rate limited, circuit open or probing, with the last error and last success. A provider nobody has called is "untested", not "healthy".
 - **Client errors are separate.** A wrong model name or a bad request is counted as a client error and is left out of the success rate.
+- **Privacy controls.** Opt-in protected local-only, cloud-only and hybrid routing, scoped client keys and bounded provider transport. See [network policy](docs/NETWORK_POLICY.md).
 - **Model discovery.** The combo editor lists advertised models from OpenAI-compatible, native Anthropic and native Gemini endpoints, warns when a name is not in the list, and has a Test button per target (disabled in strict budget mode). See [model capabilities](docs/MODEL_CAPABILITIES.md) for optional capability-aware routing and the authenticated catalog APIs.
 - **Duplicate.** config.json providers and combos can be copied into the UI as `<name>-copy` and edited there. Keys are never copied.
 - **Trends and filters.** 24 hour request chart, traffic per client key, last used per key, and Requests filters by result, client key and model.

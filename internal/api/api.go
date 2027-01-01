@@ -15,6 +15,7 @@ import (
 	"github.com/example/archway/internal/adapter"
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/budget"
+	"github.com/example/archway/internal/egress"
 	"github.com/example/archway/internal/router"
 	"github.com/example/archway/internal/store"
 )
@@ -43,18 +44,21 @@ type Server struct {
 
 // logBody stores a redacted copy of the request body when body logging is
 // enabled, and returns the body ID to link to the request log record.
-func (s *Server) logBody(keyID, combo string, body []byte) string {
-	if s.Bodies == nil {
+func (s *Server) logBody(k *auth.Key, combo string, body []byte) string {
+	if s.Bodies == nil || s.Router.Protected(k) {
 		return ""
 	}
 	bodyToLog := body
 	if s.BodyLogsRedactKeys {
 		bodyToLog = store.RedactKeys(bodyToLog)
+		if bodyToLog == nil {
+			return ""
+		}
 	}
 	if s.BodyLogsMaxBytes > 0 && int64(len(bodyToLog)) > s.BodyLogsMaxBytes {
 		bodyToLog = bodyToLog[:s.BodyLogsMaxBytes]
 	}
-	return s.Bodies.Log(keyID, combo, "", bodyToLog, s.BodyLogsMaxBytes)
+	return s.Bodies.Log(k.ID, combo, "", bodyToLog, s.BodyLogsMaxBytes)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -117,6 +121,8 @@ type authed func(http.ResponseWriter, *http.Request, *auth.Key)
 // withAuth is mandatory on every /v1 route. There is no "auth off" switch.
 func (s *Server) withAuth(h authed) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		k, ok := s.Keys.Authenticate(auth.TokenFromRequest(r))
 		if !ok {
 			if strings.HasPrefix(r.URL.Path, "/v1/messages") {
@@ -159,7 +165,7 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request, k *auth.Ke
 		writeErr(w, http.StatusForbidden, "permission_denied", "this key may not use that model")
 		return
 	}
-	profile, ok := s.Router.DescribeRoute(name)
+	profile, ok := s.Router.DescribeRouteFor(name, k)
 	if !ok {
 		writeErr(w, http.StatusNotFound, "model_not_found", "unknown model or combo")
 		return
@@ -191,9 +197,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 
 	// Only metadata is logged: never headers, keys or message content.
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model, Stream: probe.Stream}
-	rec.BodyID = s.logBody(k.ID, probe.Model, raw)
+	rec.BodyID = s.logBody(k, probe.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
+		if s.Router.Protected(k) && rec.Err != "" {
+			rec.Err = http.StatusText(rec.Status)
+			if rec.Status/100 == 2 {
+				rec.Err = "protected upstream stream interrupted"
+			}
+		}
 		if err := s.Store.LogRequest(rec); err != nil {
 			s.Log.Error("request log write failed", "err", err)
 		}
@@ -235,6 +247,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
 			writeErr(w, rec.Status, "budget_unavailable", err.Error())
+		case errors.Is(err, egress.ErrDenied):
+			rec.Status = http.StatusForbidden
+			writeErr(w, rec.Status, "network_policy_denied", "provider network policy denied")
 		case errors.Is(err, router.ErrCapability):
 			rec.Status = http.StatusBadRequest
 			writeErr(w, rec.Status, "unsupported_capability", err.Error())
@@ -269,6 +284,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 
 	h := w.Header()
 	for _, name := range []string{"Content-Type", "Cache-Control"} {
+		if out.Protected && name == "Cache-Control" {
+			continue
+		}
 		if v := out.Resp.Header.Get(name); v != "" {
 			h.Set(name, v)
 		}
@@ -293,6 +311,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	if err != nil && r.Context().Err() == nil {
 		// Headers are gone, so we cannot switch targets mid-stream.
 		rec.Err = "stream interrupted: " + err.Error()
+		if out.Protected {
+			rec.Err = "protected upstream stream interrupted"
+		}
 		if probe.Stream {
 			w.Write([]byte("data: {\"error\":{\"message\":\"upstream stream interrupted\",\"type\":\"upstream_error\"}}\n\n"))
 			if f, ok := w.(http.Flusher); ok {
@@ -325,9 +346,15 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 		return
 	}
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model, Stream: probe.Stream}
-	rec.BodyID = s.logBody(k.ID, probe.Model, raw)
+	rec.BodyID = s.logBody(k, probe.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
+		if s.Router.Protected(k) && rec.Err != "" {
+			rec.Err = http.StatusText(rec.Status)
+			if rec.Status/100 == 2 {
+				rec.Err = "protected upstream stream interrupted"
+			}
+		}
 		if err := s.Store.LogRequest(rec); err != nil {
 			s.Log.Error("request log write failed", "err", err)
 		}
@@ -352,6 +379,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
 			writeErr(w, rec.Status, "budget_unavailable", err.Error())
+		case errors.Is(err, egress.ErrDenied):
+			rec.Status = http.StatusForbidden
+			writeErr(w, rec.Status, "network_policy_denied", "provider network policy denied")
 		case errors.Is(err, router.ErrCapability):
 			rec.Status = http.StatusBadRequest
 			writeErr(w, rec.Status, "unsupported_capability", err.Error())
@@ -385,6 +415,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 	}
 	h := w.Header()
 	for _, name := range []string{"Content-Type", "Cache-Control"} {
+		if out.Protected && name == "Cache-Control" {
+			continue
+		}
 		if v := out.Resp.Header.Get(name); v != "" {
 			h.Set(name, v)
 		}
@@ -407,6 +440,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 	}
 	if err != nil && r.Context().Err() == nil {
 		rec.Err = "stream interrupted: " + err.Error()
+		if out.Protected {
+			rec.Err = "protected upstream stream interrupted"
+		}
 		if probe.Stream {
 			w.Write([]byte("event: error\ndata: {\"error\":{\"message\":\"upstream stream interrupted\",\"type\":\"upstream_error\"}}\n\n"))
 			if f, ok := w.(http.Flusher); ok {
@@ -437,9 +473,15 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 		return
 	}
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model}
-	rec.BodyID = s.logBody(k.ID, probe.Model, raw)
+	rec.BodyID = s.logBody(k, probe.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
+		if s.Router.Protected(k) && rec.Err != "" {
+			rec.Err = http.StatusText(rec.Status)
+			if rec.Status/100 == 2 {
+				rec.Err = "protected upstream stream interrupted"
+			}
+		}
 		if err := s.Store.LogRequest(rec); err != nil {
 			s.Log.Error("request log write failed", "err", err)
 		}
@@ -464,6 +506,9 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
 			writeErr(w, rec.Status, "budget_unavailable", err.Error())
+		case errors.Is(err, egress.ErrDenied):
+			rec.Status = http.StatusForbidden
+			writeErr(w, rec.Status, "network_policy_denied", "provider network policy denied")
 		case errors.Is(err, router.ErrCapability):
 			rec.Status = http.StatusBadRequest
 			writeErr(w, rec.Status, "unsupported_capability", err.Error())
@@ -497,6 +542,9 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 	}
 	h := w.Header()
 	for _, name := range []string{"Content-Type", "Cache-Control"} {
+		if out.Protected && name == "Cache-Control" {
+			continue
+		}
 		if v := out.Resp.Header.Get(name); v != "" {
 			h.Set(name, v)
 		}
@@ -516,6 +564,9 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 	}
 	if err != nil && r.Context().Err() == nil {
 		rec.Err = "stream interrupted: " + err.Error()
+		if out.Protected {
+			rec.Err = "protected upstream stream interrupted"
+		}
 	}
 }
 
@@ -550,12 +601,18 @@ func writeErr(w http.ResponseWriter, status int, code, msg string) {
 }
 
 func (s *Server) dispatch(ctx context.Context, k *auth.Key, model string, pl router.Payload, rec *store.Record) (*router.Outcome, error) {
+	pl.ClientKey = k
+	rec.NetworkPolicy = s.Router.NetworkPolicy()
+	if k.NetworkPolicy != "" {
+		rec.NetworkPolicy += ":" + k.NetworkPolicy
+	}
 	if s.Router.StrictBudget() {
 		pl.Budget = s.Budget
-		pl.ClientKey = k
 		rec.LedgerManaged = true
 	}
-	return s.Router.DispatchPayload(ctx, model, pl)
+	out, err := s.Router.DispatchPayload(ctx, model, pl)
+	rec.PolicyDenied = errors.Is(err, egress.ErrDenied)
+	return out, err
 }
 
 func (s *Server) account(out *router.Outcome, tap *usageTap, rec *store.Record, complete, embedding bool) {

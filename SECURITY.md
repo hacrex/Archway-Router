@@ -20,13 +20,14 @@ vulnerabilities publicly until they have been addressed.
   explicitly set `listen` to `0.0.0.0`. A warning is logged for non-loopback
   binds — put TLS in front if you expose it.
 - **Client keys are hashed.** Only SHA-256 hashes are stored on disk; the
-  plaintext token is shown once at creation time.
+  plaintext token is shown once at creation time. Mutations use OS sidecar locking.
+- **Opt-in provider network policy.** See [Network policy](docs/NETWORK_POLICY.md) for protected local-only/cloud-only/hybrid modes, client provider scopes and limitations.
 - **Provider keys are encrypted.** UI-saved provider keys are encrypted with
-  AES-256-GCM under `ARCHWAY_MASTER_KEY` (env only, never on disk). Losing the
+  AES-256-GCM under `ARCHWAY_MASTER_KEY` (environment or user-controlled env file; never in the provider-key store). Losing the
   master key makes stored keys unreadable — back it up.
 - **Metadata-only logs.** The request log never stores headers, keys, or message
   bodies unless you opt into `body_logs.enabled`, which stores redacted bodies
-  (secret-looking keys are replaced with `[REDACTED]`).
+  (secret-looking keys are replaced with `[REDACTED]`). Key-name redaction does not detect all secrets. Protected execution suppresses request body logs.
 - **Strict admin CSP.** The admin UI has `default-src 'none'; script-src 'self';
   style-src 'self'` — no inline scripts, no CDN, no web fonts.
 - **Admin token required.** Every admin API call needs `ARCHWAY_ADMIN_TOKEN`;
@@ -44,9 +45,7 @@ Gatekeeper will show a warning on first run. To eliminate this:
 
 ## Architectural notes
 
-- Archway is a single static binary with no runtime dependencies — no supply
-  chain risk from shared libraries.
-- All Go dependencies are stdlib-only. No external modules are pulled at build
-  time, so `go build` is reproducible and auditable.
+- Archway is a single static binary with no runtime dependencies — no dynamic runtime-library dependency in the release executable; supply-chain risk still exists.
+- Go runtime/standard library includes toolchain-vendored modules; no project external Go modules. See [License and provenance](docs/LICENSE_AND_PROVENANCE.md) for reviewed notices and release gates.
 - The admin UI embeds all HTML/CSS/JS at compile time (`//go:embed`) — no
   external assets are loaded at runtime.

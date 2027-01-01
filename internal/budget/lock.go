@@ -2,6 +2,7 @@ package budget
 
 import (
 	"fmt"
+	"github.com/example/archway/internal/filelock"
 	"os"
 	"path/filepath"
 )
@@ -12,13 +13,11 @@ func LockDirectory(dir string) (*os.File, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(filepath.Join(dir, "gateway.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	f, err := filelock.Acquire(filepath.Join(dir, "gateway.lock"), 0)
 	if err != nil {
-		return nil, err
-	}
-	if err := lockFile(f); err != nil {
-		f.Close()
 		return nil, fmt.Errorf("data directory already in use or cannot be locked: %w", err)
 	}
 	return f, nil
 }
+
+func syncDirectory(dir string) error { return filelock.SyncDirectory(dir) }

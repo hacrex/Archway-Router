@@ -15,6 +15,7 @@ import (
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/config"
 	"github.com/example/archway/internal/discover"
+	"github.com/example/archway/internal/egress"
 	"github.com/example/archway/internal/managed"
 )
 
@@ -151,7 +152,7 @@ func doctorCmd(args []string) error {
 			fails++
 		}
 	}
-	if cfgErr == nil {
+	if cfgErr == nil && cfg.NetworkPolicy != egress.CloudOnly {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		for _, f := range discover.Detect(ctx, discover.Defaults) {
 			fmt.Printf("info  %-22s %s (%d models)\n", "local "+f.Name, f.BaseURL, len(f.Models))

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -25,6 +26,7 @@ type encKey struct {
 }
 
 type provider struct {
+	Execution     string   `json:"execution,omitempty"`
 	Name          string   `json:"name"`
 	BaseURL       string   `json:"base_url"`
 	RPM           int      `json:"rpm"`
@@ -44,6 +46,7 @@ type fileData struct {
 // ProviderInput is what the UI sends. Keys nil or empty means "keep stored keys"
 // (or none for a new provider); ClearKeys removes them.
 type ProviderInput struct {
+	Execution     string   `json:"execution,omitempty"`
 	Name          string   `json:"name"`
 	BaseURL       string   `json:"base_url"`
 	Keys          []string `json:"keys"`
@@ -55,6 +58,7 @@ type ProviderInput struct {
 }
 
 type ProviderView struct {
+	Execution     string   `json:"execution,omitempty"`
 	Name          string   `json:"name"`
 	BaseURL       string   `json:"base_url"`
 	Source        string   `json:"source"` // "file" or "ui"
@@ -149,7 +153,7 @@ func (m *Manager) effective(d fileData) (*config.Config, error) {
 		c.Budget = *d.Budget
 	}
 	for _, p := range d.Providers {
-		cp := config.Provider{Name: p.Name, Type: "openai", BaseURL: p.BaseURL, RPM: p.RPM, MaxConcurrent: p.MaxConcurrent,
+		cp := config.Provider{Name: p.Name, Execution: p.Execution, Type: "openai", BaseURL: p.BaseURL, RPM: p.RPM, MaxConcurrent: p.MaxConcurrent,
 			DailyRequests: p.DailyRequests, DailyTokens: p.DailyTokens, StaticKeys: []string{}}
 		for _, k := range p.Keys {
 			if !m.KeyStorage() {
@@ -242,10 +246,13 @@ func (m *Manager) UpsertProvider(in ProviderInput) error {
 			idx = i
 		}
 	}
-	np := provider{Name: in.Name, BaseURL: in.BaseURL, RPM: in.RPM, MaxConcurrent: in.MaxConcurrent,
+	np := provider{Name: in.Name, Execution: in.Execution, BaseURL: in.BaseURL, RPM: in.RPM, MaxConcurrent: in.MaxConcurrent,
 		DailyRequests: in.DailyRequests, DailyTokens: in.DailyTokens}
 	if idx >= 0 {
 		np.Keys = d.Providers[idx].Keys
+		if np.Execution == "" {
+			np.Execution = d.Providers[idx].Execution
+		}
 	}
 	if in.ClearKeys {
 		np.Keys = nil
@@ -258,6 +265,9 @@ func (m *Manager) UpsertProvider(in ProviderInput) error {
 			}
 			fresh = append(fresh, k)
 		}
+	}
+	if idx >= 0 && len(np.Keys) > 0 && len(fresh) == 0 && !sameOrigin(d.Providers[idx].BaseURL, in.BaseURL) {
+		return errors.New("provider origin changed: explicitly replace or clear stored keys before saving")
 	}
 	if len(fresh) > 0 {
 		if !m.KeyStorage() {
@@ -464,11 +474,11 @@ func (m *Manager) View() View {
 		v.Budget = &b
 	}
 	for _, p := range m.base.Providers {
-		v.Providers = append(v.Providers, ProviderView{Name: p.Name, BaseURL: p.BaseURL, Source: "file", RPM: p.RPM,
+		v.Providers = append(v.Providers, ProviderView{Name: p.Name, Execution: p.Execution, BaseURL: p.BaseURL, Source: "file", RPM: p.RPM,
 			MaxConcurrent: p.MaxConcurrent, DailyRequests: p.DailyRequests, DailyTokens: p.DailyTokens, KeyEnvs: p.KeyEnvs, KeyHints: []string{}})
 	}
 	for _, p := range m.data.Providers {
-		pv := ProviderView{Name: p.Name, BaseURL: p.BaseURL, Source: "ui", RPM: p.RPM, MaxConcurrent: p.MaxConcurrent,
+		pv := ProviderView{Name: p.Name, Execution: p.Execution, BaseURL: p.BaseURL, Source: "ui", RPM: p.RPM, MaxConcurrent: p.MaxConcurrent,
 			DailyRequests: p.DailyRequests, DailyTokens: p.DailyTokens, KeyHints: []string{}, KeyEnvs: []string{}}
 		for _, k := range p.Keys {
 			pv.KeyHints = append(pv.KeyHints, k.Hint)
@@ -484,4 +494,11 @@ func (m *Manager) View() View {
 	sort.Slice(v.Providers, func(i, j int) bool { return v.Providers[i].Name < v.Providers[j].Name })
 	sort.Slice(v.Combos, func(i, j int) bool { return v.Combos[i].Name < v.Combos[j].Name })
 	return v
+}
+
+// Do not silently carry encrypted keys to a replacement provider origin.
+func sameOrigin(old, new string) bool {
+	a, e := url.Parse(old)
+	b, f := url.Parse(new)
+	return e == nil && f == nil && a.Scheme == b.Scheme && strings.EqualFold(a.Host, b.Host)
 }

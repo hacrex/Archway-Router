@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/example/archway/internal/egress"
 	"math"
 	"net"
 	"net/url"
@@ -154,6 +155,7 @@ type Config struct {
 	// the pricing table, so only priced targets count toward it.
 	Budget Budget `json:"budget"`
 	// StrictBudget is startup-only and preserves legacy soft caps when false.
+	NetworkPolicy            string                       `json:"network_policy,omitempty"` // startup-only, legacy by default
 	StrictBudget             bool                         `json:"strict_budget,omitempty"`
 	ModelCapabilities        map[string]ModelCapabilities `json:"model_capabilities,omitempty"`
 	RequireKnownCapabilities bool                         `json:"require_known_capabilities,omitempty"`
@@ -237,6 +239,12 @@ func (c *Config) ApplyDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if !egress.Valid(c.NetworkPolicy) {
+		return fmt.Errorf("config: invalid network_policy")
+	}
+	if egress.Protected(c.NetworkPolicy) && c.BodyLogs.Enabled {
+		return fmt.Errorf("config: body logs must be disabled in protected network mode")
+	}
 	if c.ResponseIdleTimeoutSec < 0 || c.FirstByteTimeoutSec < 0 {
 		return fmt.Errorf("config: timeout values cannot be negative")
 	}
@@ -249,6 +257,11 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate provider %q", p.Name)
 		}
 		provs[p.Name] = true
+		if egress.Protected(c.NetworkPolicy) && egress.Allows(c.NetworkPolicy, p.Execution) {
+			if err := egress.Endpoint(p.Execution, p.BaseURL); err != nil {
+				return fmt.Errorf("config: provider %q: %w", p.Name, err)
+			}
+		}
 		if p.Execution != "" && p.Execution != "local" && p.Execution != "cloud" && p.Execution != "unknown" {
 			return fmt.Errorf("config: provider %q: invalid execution classification", p.Name)
 		}

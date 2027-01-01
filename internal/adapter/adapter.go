@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/example/archway/internal/egress"
 	"net/http"
 	"strings"
 )
@@ -186,5 +187,21 @@ func NewAdapter(kind Kind) Adapter {
 		return NewGemini()
 	default:
 		return NewOpenAI()
+	}
+}
+
+// NewProtectedAdapter is bound to an explicitly classified endpoint.
+func NewProtectedAdapter(kind Kind, execution, base string) (Adapter, error) {
+	client, err := egress.Client(execution, base)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case KindAnthropic:
+		return &Anthropic{Client: client}, nil
+	case KindGemini:
+		return &Gemini{Client: client}, nil
+	default:
+		return &OpenAI{Client: client}, nil
 	}
 }

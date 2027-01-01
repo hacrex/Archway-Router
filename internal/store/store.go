@@ -25,6 +25,8 @@ type Record struct {
 	TokensIn        int64     `json:"tokens_in"`
 	TokensOut       int64     `json:"tokens_out"`
 	CostUSD         float64   `json:"cost_usd"`
+	NetworkPolicy   string    `json:"network_policy,omitempty"`
+	PolicyDenied    bool      `json:"policy_denied,omitempty"`
 	LedgerManaged   bool      `json:"ledger_managed,omitempty"`
 	UsageConfidence string    `json:"usage_confidence,omitempty"`
 	Err             string    `json:"err,omitempty"`

@@ -12,6 +12,7 @@ import (
 	"github.com/example/archway/internal/anthropic"
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/budget"
+	"github.com/example/archway/internal/egress"
 	"github.com/example/archway/internal/router"
 	"github.com/example/archway/internal/store"
 )
@@ -67,9 +68,15 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	}
 
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: req.Model, Stream: req.Stream}
-	rec.BodyID = s.logBody(k.ID, req.Model, raw)
+	rec.BodyID = s.logBody(k, req.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
+		if s.Router.Protected(k) && rec.Err != "" {
+			rec.Err = http.StatusText(rec.Status)
+			if rec.Status/100 == 2 {
+				rec.Err = "protected upstream stream interrupted"
+			}
+		}
 		if err := s.Store.LogRequest(rec); err != nil {
 			s.Log.Error("request log write failed", "err", err)
 		}
@@ -93,6 +100,8 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			rec.Status = http.StatusPaymentRequired
 		case errors.Is(err, budget.ErrLedger):
 			rec.Status = http.StatusServiceUnavailable
+		case errors.Is(err, egress.ErrDenied):
+			rec.Status = http.StatusForbidden
 		case errors.Is(err, router.ErrCapability):
 			rec.Status = http.StatusBadRequest
 		case errors.Is(err, router.ErrNoCombo):

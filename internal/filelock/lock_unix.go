@@ -1,15 +1,15 @@
 //go:build linux || darwin || freebsd || openbsd || netbsd || dragonfly
 
-package budget
+package filelock
 
 import (
 	"os"
 	"syscall"
 )
 
-func lockFile(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
+func Lock(f *os.File) error { return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
 
-func syncDirectory(dir string) error {
+func SyncDirectory(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
 		return err

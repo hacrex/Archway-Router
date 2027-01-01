@@ -7,7 +7,7 @@ handled by GitHub Actions; everything else needs you.
 
 - [ ] Set `ARCHWAY_REPO=hacrex/Archway-Router` (or your fork) so `archway update` knows where releases live.
 - [ ] Review `CHANGELOG.md` and bump the version in your head (the tag is the version).
-- [ ] Make sure `main` is green: `go test ./...` passes locally and on CI.
+- [ ] Make sure `main` is green: Go race tests and supply-chain/vulnerability gate pass on CI. Review [license and provenance](docs/LICENSE_AND_PROVENANCE.md).
 
 ## Cut the release
 
@@ -17,12 +17,12 @@ handled by GitHub Actions; everything else needs you.
    git push origin v0.11.0
    ```
    - [CI] `test.yml` runs on `main` (gofmt, vet, race tests on ubuntu/windows/mac).
-   - [CI] `release.yml` builds 6 platform archives + checksums, creates the GitHub
-     release, signs artifacts with Sigstore, and builds/pushes the multi-arch
+   - [CI] `release.yml` builds 6 platform archives + checksums, validates license notices and SPDX SBOMs, attests artifacts before the GitHub
+     release, and builds/pushes the multi-arch
      Docker image to `ghcr.io/hacrex/archway-router`.
 
 2. **Verify the release.**
-   - [ ] GitHub release page exists with all 6 archives + `checksums.txt`.
+   - [ ] GitHub release page exists with all 6 archives + 6 SPDX JSON SBOMs + `checksums.txt`.
    - [ ] `ghcr.io/hacrex/archway-router:v0.11.0` image exists.
    - [ ] Install from the release: `sh scripts/install.sh --from-dir dist` (or point
      users at `https://github.com/hacrex/Archway-Router/releases/latest/download`).

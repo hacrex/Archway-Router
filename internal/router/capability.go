@@ -10,8 +10,10 @@ import (
 	"strings"
 
 	"github.com/example/archway/internal/adapter"
+	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/capability"
 	"github.com/example/archway/internal/config"
+	"github.com/example/archway/internal/egress"
 )
 
 func (r *Router) checkCapability(p *Provider, t config.Target, kind adapter.Kind, body []byte) error {
@@ -57,7 +59,14 @@ func (r *Router) ModelCatalog(ctx context.Context, provider string) ([]ModelInfo
 	if p == nil {
 		return nil, fmt.Errorf("unknown provider %q", provider)
 	}
-	a, ok := r.adapterOf(p).(adapter.ModelLister)
+	if !r.AllowsProvider(p, nil) {
+		return nil, egress.ErrDenied
+	}
+	up := r.adapterOf(p)
+	if r.Protected(nil) {
+		up = p.ProtectedAdapter
+	}
+	a, ok := up.(adapter.ModelLister)
 	if !ok {
 		return nil, errors.New("this provider type cannot list models")
 	}
@@ -116,6 +125,9 @@ type RouteCapability struct {
 }
 
 func (r *Router) DescribeRoute(name string) (RouteCapabilities, bool) {
+	return r.DescribeRouteFor(name, nil)
+}
+func (r *Router) DescribeRouteFor(name string, key *auth.Key) (RouteCapabilities, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	c, ok := r.resolve(name)
@@ -134,7 +146,7 @@ func (r *Router) DescribeRoute(name string) (RouteCapabilities, bool) {
 	out := RouteCapabilities{Model: name, RequireKnown: r.requireKnownCapabilities, Targets: []RouteCapability{}}
 	for _, t := range c.Targets {
 		p := r.providers[t.Provider]
-		if p == nil {
+		if p == nil || !r.AllowsProvider(p, key) {
 			continue
 		}
 		exec := p.Execution
@@ -144,4 +156,24 @@ func (r *Router) DescribeRoute(name string) (RouteCapabilities, bool) {
 		out.Targets = append(out.Targets, RouteCapability{Execution: exec, LoopbackEndpoint: localEndpoint(p.BaseURL), Capabilities: capability.For(p.Kind, r.modelCapabilities[t.String()])})
 	}
 	return out, true
+}
+
+// NetworkPolicy is startup-only, like strict budgeting.
+func (r *Router) NetworkPolicy() string {
+	if r.networkPolicy == "" {
+		return egress.Legacy
+	}
+	return r.networkPolicy
+}
+func (r *Router) Protected(k *auth.Key) bool {
+	return egress.Protected(r.networkPolicy) || (k != nil && egress.Protected(k.NetworkPolicy))
+}
+func (r *Router) AllowsProvider(p *Provider, k *auth.Key) bool {
+	if !egress.Allows(r.networkPolicy, p.Execution) || !k.AllowsProvider(p.Name) {
+		return false
+	}
+	if k != nil && !egress.Allows(k.NetworkPolicy, p.Execution) {
+		return false
+	}
+	return !r.Protected(k) || p.ProtectedAdapter != nil
 }

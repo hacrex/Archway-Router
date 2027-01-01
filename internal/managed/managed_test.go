@@ -97,6 +97,10 @@ func TestProviderAndComboLifecycleWithLiveReload(t *testing.T) {
 		}
 	}
 
+	// A different origin must not implicitly inherit provider credentials.
+	if err := m.UpsertProvider(ProviderInput{Name: "groq", BaseURL: "https://other.example/v1"}); err == nil {
+		t.Fatal("origin change silently retained credentials")
+	}
 	// Update without keys keeps the stored ones.
 	if err := m.UpsertProvider(ProviderInput{Name: "groq", BaseURL: "https://api.groq.com/openai/v1", DailyRequests: 80}); err != nil {
 		t.Fatal(err)

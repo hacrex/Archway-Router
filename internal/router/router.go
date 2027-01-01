@@ -21,6 +21,7 @@ import (
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/budget"
 	"github.com/example/archway/internal/config"
+	"github.com/example/archway/internal/egress"
 )
 
 var ErrNoCombo = errors.New("unknown model or combo")
@@ -49,14 +50,15 @@ func (e *AllFailedError) Error() string {
 }
 
 type Provider struct {
-	Name      string
-	Execution string
-	BaseURL   string
-	Kind      adapter.Kind // openai or anthropic
-	Adapter   adapter.Adapter
-	Keys      *KeyPool
-	Limiter   *Limiter
-	Quota     *Quota
+	ProtectedAdapter adapter.Adapter
+	Name             string
+	Execution        string
+	BaseURL          string
+	Kind             adapter.Kind // openai or anthropic
+	Adapter          adapter.Adapter
+	Keys             *KeyPool
+	Limiter          *Limiter
+	Quota            *Quota
 }
 
 type Combo struct {
@@ -77,6 +79,7 @@ type Outcome struct {
 	// ("groq/m: upstream 500", "deepseek/m: ok"). Length 1 means no fallback.
 	Trail       []string
 	Reservation *budget.Reservation
+	Protected   bool
 }
 
 type Options struct {
@@ -101,6 +104,7 @@ type Router struct {
 	aliases                  []aliasRule
 	lats                     *latencyTracker
 	strictBudget             bool
+	networkPolicy            string
 	modelCapabilities        map[string]config.ModelCapabilities
 	requireKnownCapabilities bool
 }
@@ -113,18 +117,19 @@ func New(cfg *config.Config, opt Options) *Router {
 	sleep := opt.Sleep
 	// A nil sleep uses cancellable backoff; tests can inject a no-op.
 	r := &Router{
-		now:          now,
-		health:       map[string]*provHealth{},
-		providers:    map[string]*Provider{},
-		combos:       map[string]*Combo{},
-		breaker:      NewBreaker(cfg.Breaker.Threshold, time.Duration(cfg.Breaker.CooldownSec)*time.Second, now),
-		locks:        newLockout(now),
-		retries:      cfg.Retries,
-		ttfb:         time.Duration(cfg.FirstByteTimeoutSec) * time.Second,
-		sleep:        sleep,
-		pricing:      cfg.Pricing,
-		lats:         newLatencyTracker(),
-		strictBudget: cfg.StrictBudget,
+		now:           now,
+		health:        map[string]*provHealth{},
+		providers:     map[string]*Provider{},
+		combos:        map[string]*Combo{},
+		breaker:       NewBreaker(cfg.Breaker.Threshold, time.Duration(cfg.Breaker.CooldownSec)*time.Second, now),
+		locks:         newLockout(now),
+		retries:       cfg.Retries,
+		ttfb:          time.Duration(cfg.FirstByteTimeoutSec) * time.Second,
+		sleep:         sleep,
+		pricing:       cfg.Pricing,
+		lats:          newLatencyTracker(),
+		strictBudget:  cfg.StrictBudget,
+		networkPolicy: cfg.NetworkPolicy,
 	}
 	r.Reload(cfg)
 	return r
@@ -146,10 +151,15 @@ func (r *Router) Reload(cfg *config.Config) {
 		}
 		np := &Provider{Name: p.Name, BaseURL: p.BaseURL, Kind: kind, Execution: p.Execution}
 		if old := r.providers[p.Name]; old != nil {
-			old.Keys.SetKeys(p.Keys())
+			if old.BaseURL == p.BaseURL && old.Kind == kind && old.Execution == p.Execution {
+				old.Keys.SetKeys(p.Keys())
+				np.Keys = old.Keys
+			} else {
+				np.Keys = NewKeyPool(p.Keys(), r.now)
+			}
 			old.Limiter.SetLimits(p.RPM, p.MaxConcurrent)
 			old.Quota.SetLimits(p.DailyRequests, p.DailyTokens)
-			np.Keys, np.Limiter, np.Quota = old.Keys, old.Limiter, old.Quota
+			np.Limiter, np.Quota = old.Limiter, old.Quota
 			if old.Kind == kind {
 				np.Adapter = old.Adapter // keep connection pooling and state
 			} else {
@@ -160,6 +170,11 @@ func (r *Router) Reload(cfg *config.Config) {
 			np.Keys = NewKeyPool(p.Keys(), r.now)
 			np.Limiter = NewLimiter(p.RPM, p.MaxConcurrent, r.now)
 			np.Quota = NewQuota(p.DailyRequests, p.DailyTokens, r.now)
+		}
+		if old := r.providers[p.Name]; old != nil && old.BaseURL == p.BaseURL && old.Kind == kind && old.Execution == p.Execution {
+			np.ProtectedAdapter = old.ProtectedAdapter
+		} else {
+			np.ProtectedAdapter, _ = adapter.NewProtectedAdapter(kind, p.Execution, p.BaseURL)
 		}
 		provs[p.Name] = np
 	}
@@ -402,11 +417,18 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	var reasons []string
 	var denied error
 	capabilitySkips := 0
+	policySkips := 0
+	protected := r.Protected(pl.ClientKey)
 	ordered := combo.Strategy.Order(combo.Targets)
 	for _, t := range ordered {
 		p := r.prov(t.Provider)
 		if p == nil {
 			reasons = append(reasons, t.String()+": provider removed")
+			continue
+		}
+		if !r.AllowsProvider(p, pl.ClientKey) {
+			policySkips++
+			reasons = append(reasons, t.String()+": network policy denied")
 			continue
 		}
 		if r.locks.Locked(t) {
@@ -458,7 +480,7 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 			return nil, err
 		}
 		start := r.now()
-		out, err := r.tryTarget(ctx, p, t, b, kind, t.ReasoningEffort, pl, name, combo.Name)
+		out, err := r.tryTarget(ctx, p, t, b, kind, t.ReasoningEffort, pl, name, combo.Name, protected)
 		if err == nil {
 			combo.Strategy.Success(t)
 			r.lats.record(t, r.now().Sub(start))
@@ -471,6 +493,9 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 		if errors.Is(err, budget.ErrLedger) {
 			return nil, err
 		}
+		if errors.Is(err, egress.ErrDenied) {
+			policySkips++
+		}
 		if errors.Is(err, budget.ErrDenied) {
 			denied = err
 		}
@@ -479,13 +504,16 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	if denied != nil {
 		return nil, denied
 	}
+	if policySkips == len(ordered) && policySkips > 0 {
+		return nil, egress.ErrDenied
+	}
 	if capabilitySkips == len(ordered) && capabilitySkips > 0 {
 		return nil, fmt.Errorf("%w: %s", ErrCapability, strings.Join(reasons, "; "))
 	}
 	return nil, &AllFailedError{Reasons: reasons}
 }
 
-func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind, reasoningEffort string, pl Payload, requested, canonical string) (*Outcome, error) {
+func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, body []byte, kind adapter.Kind, reasoningEffort string, pl Payload, requested, canonical string, protected bool) (*Outcome, error) {
 	retries, ttfb, idle := r.settings()
 	attempts := p.Keys.Len() + retries
 	if attempts < 1 {
@@ -525,12 +553,19 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 				return nil, err
 			}
 		}
-		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, idle, kind, reasoningEffort)
+		resp, cancel, err := r.attempt(ctx, p, key, body, ttfb, idle, kind, reasoningEffort, protected)
 		if err != nil {
 			release()
 			if ctx.Err() != nil {
 				r.breaker.Neutral(p.Name)
 				return nil, ctx.Err()
+			}
+			if errors.Is(err, egress.ErrDenied) {
+				r.breaker.Neutral(p.Name)
+				return nil, egress.ErrDenied
+			}
+			if protected {
+				err = errors.New("protected upstream connection failed")
 			}
 			r.breaker.Failure(p.Name)
 			r.noteErr(p.Name, err.Error())
@@ -551,10 +586,14 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}, onReadError: func(err error) {
 				if ctx.Err() == nil {
 					r.breaker.Failure(p.Name)
-					r.noteErr(p.Name, err.Error())
+					msg := err.Error()
+					if protected {
+						msg = "protected upstream read failed"
+					}
+					r.noteErr(p.Name, msg)
 				}
 			}}
-			return &Outcome{Resp: resp, Target: t, Reservation: reservation}, nil
+			return &Outcome{Resp: resp, Target: t, Reservation: reservation, Protected: protected}, nil
 		case code == http.StatusTooManyRequests:
 			p.Keys.Cooldown(idx, retryAfter(resp, now))
 			r.breaker.Neutral(p.Name)
@@ -582,10 +621,17 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			r.backoff(ctx, i)
 			continue
 		default:
-			// Other 4xx are the client's problem: pass them through unchanged.
+			if protected {
+				cancel()
+				resp.Body.Close()
+				resp.Body = io.NopCloser(strings.NewReader(`{"error":{"message":"upstream request rejected","type":"upstream_error"}}`))
+				resp.Header = http.Header{"Content-Type": []string{"application/json"}}
+				resp.ContentLength = -1
+			}
+			// Other 4xx are the client's problem: pass them through unchanged in legacy mode.
 			r.breaker.Success(p.Name)
 			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
-			return &Outcome{Resp: resp, Target: t, Reservation: reservation}, nil
+			return &Outcome{Resp: resp, Target: t, Reservation: reservation, Protected: protected}, nil
 		}
 		cancel()
 		resp.Body.Close()
@@ -597,13 +643,22 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 // attempt performs one upstream call. For 2xx it waits for the first body
 // byte (bounded by the first-byte timeout) so a dead stream can still fall
 // back. The returned cancel must be called when the body is finished.
-func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb, idle time.Duration, kind adapter.Kind, reasoningEffort string) (*http.Response, context.CancelFunc, error) {
+func (r *Router) attempt(ctx context.Context, p *Provider, key string, body []byte, ttfb, idle time.Duration, kind adapter.Kind, reasoningEffort string, protected bool) (*http.Response, context.CancelFunc, error) {
 	if r.strictBudget {
 		ctx = adapter.NoRedirects(ctx)
 	}
 	actx, cancel := context.WithCancel(ctx)
 	timer := time.AfterFunc(ttfb, cancel)
-	resp, err := r.adapterOf(p).Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind, ReasoningEffort: reasoningEffort})
+	a := r.adapterOf(p)
+	if protected {
+		a = p.ProtectedAdapter
+		if a == nil {
+			timer.Stop()
+			cancel()
+			return nil, nil, egress.ErrDenied
+		}
+	}
+	resp, err := a.Do(actx, adapter.Request{BaseURL: p.BaseURL, Key: key, Body: body, Kind: kind, ReasoningEffort: reasoningEffort})
 	if err != nil {
 		timer.Stop()
 		cancel()

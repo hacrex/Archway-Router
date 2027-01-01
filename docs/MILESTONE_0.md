@@ -26,12 +26,17 @@ The newly bounded idle wait affects intentionally idle streams; set response_idl
 - Added model capability profiles, explicit known/unknown policy, pre-dispatch request feature filtering, authenticated client capability metadata, and enriched admin discovery across OpenAI-compatible, native Anthropic and native Gemini providers.
 - Native Gemini plain-text generation and conservative usage handling improved. Unsupported translations now surface a capability error when no compatible target exists. See [Model capabilities](MODEL_CAPABILITIES.md).
 
+## Fourth tranche — B05 and B06
+
+- Opt-in local-only, cloud-only and hybrid provider policy, scoped client keys, DNS/IP-pinned HTTP transport, credential lifecycle hardening and privacy-sensitive metadata logging. See [Network policy](NETWORK_POLICY.md).
+- Reviewed Go runtime/license inventory, SPDX per-platform binary SBOMs, archive verification, immutable workflow action refs, vulnerability gate and release/OCI provenance workflow. See [License and provenance](LICENSE_AND_PROVENANCE.md).
+
 ## Remaining Milestone 0 gates
 
 - B01: extend baseline into explicit golden fixtures for every API, CLI and Docker invocation.
 - B02: complete stream terminal-event validation and health semantics (first byte versus complete); explicit absolute request deadlines; additional fault and race tests.
 - B03 follow-up: provider tariff/ceiling certification, journal retention/compaction, billing reconciliation automation and cross-platform runtime CI. Legacy JSONL accounting remains NOT a hard concurrent spending limit.
 - B04 follow-up: live provider integration tests, automatic model capability verification, exact input/modality token accounting and full native Gemini streaming/multimodal/tool parity. Core registry and explicit unsupported-capability path are implemented.
-- B05: DNS/IP and egress policy (including DNS rebinding, proxies, private-mode runtime verification), key file multi-process writer hardening.
-- B06: dependency license and provenance policies and SBOM generation/verification, release gates.
+- B05 follow-up: actual offline runtime validation, OS/firewall isolation, OS keychain, broader secret detection and audit tamper protection. Core provider transport and multi-process key writer protections are implemented.
+- B06 follow-up: hosted vulnerability and cross-platform CI results, Docker image SBOM/attestation validation and supported Go toolchain review. Core dependency/license/SBOM/release gate implemented.
 - Windows/macOS CI and existing release workflows must remain green. No desktop dependencies or GUI work in this tranche.
