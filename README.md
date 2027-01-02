@@ -432,3 +432,8 @@ The M4 `archway agent help` preview adds bounded operator-mediated
 multi-turn native tool calling and explicit JSON decision mode over
 protected gateway routes, with separate approval of tool calls and result
 disclosure. See [M4 architecture and limitations](docs/MILESTONE_4.md).
+
+The encrypted `archway agent workspace help` preview adds custom profiles,
+operator-authored memory, reusable multi-stage workflows and durable
+stage-boundary resume with explicit reconciliation of interrupted jobs.
+See [M4 workspace examples](docs/MILESTONE_4.md).

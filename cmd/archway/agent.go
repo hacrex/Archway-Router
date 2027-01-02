@@ -22,6 +22,7 @@ import (
 )
 
 const agentUsage = `archway agent run [flags]
+archway agent workspace help   encrypted profiles, memory and workflows
   -registry PATH       reviewed MCP registry
   -task-file PATH      explicit local UTF-8 task file (max 8 KiB)
   -gateway URL         numeric loopback Archway gateway
@@ -45,6 +46,9 @@ func agentCmd(args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "-h" || args[0] == "--help" {
 		_, err := fmt.Print(agentUsage)
 		return err
+	}
+	if args[0] == "workspace" {
+		return agentWorkspaceCmd(args[1:])
 	}
 	if args[0] != "run" {
 		return errors.New("unknown agent action")
@@ -90,34 +94,7 @@ func agentCmd(args []string) error {
 	defer stop()
 	reader := bufio.NewReaderSize(os.Stdin, 256)
 	approve := func(ctx context.Context, review agent.Review) (bool, error) {
-		// JSON encoding escapes control characters from untrusted tool arguments/output.
-		b, err := json.MarshalIndent(review, "", "  ")
-		if err != nil {
-			return false, err
-		}
-		var nonce [16]byte
-		if _, err = rand.Read(nonce[:]); err != nil {
-			return false, err
-		}
-		phrase := "approve " + hex.EncodeToString(nonce[:])
-		if _, err = fmt.Fprintf(os.Stderr, "\nReview the following operation/data carefully:\n%s\nType %s to approve, or anything else to stop: ", terminalJSON(string(b)), phrase); err != nil {
-			return false, err
-		}
-		type line struct {
-			value string
-			err   error
-		}
-		ch := make(chan line, 1)
-		go func() { v, e := reader.ReadSlice('\n'); ch <- line{string(v), e} }()
-		select {
-		case <-ctx.Done():
-			return false, ctx.Err()
-		case v := <-ch:
-			if v.err != nil {
-				return false, errors.New("approval input closed or too long")
-			}
-			return strings.TrimRight(v.value, "\r\n") == phrase, nil
-		}
+		return interactiveApproval(ctx, reader, review)
 	}
 	res, err := agent.Run(ctx, g, r, task, agent.Options{Mode: *mode, MaxTurns: *turns, MaxCalls: *calls, AnswerTokens: *tokens, ContextBytes: *contextBytes, TotalBytes: *totalBytes, Timeout: *timeout, AllowCloudOutput: *cloudOutput, AuditDir: *audit}, approve)
 	if res.AuditID != "" {
@@ -128,6 +105,36 @@ func agentCmd(args []string) error {
 		}
 	}
 	return err
+}
+func interactiveApproval(ctx context.Context, reader *bufio.Reader, review any) (bool, error) {
+	// JSON encoding escapes control characters from untrusted tool arguments/output.
+	b, err := json.MarshalIndent(review, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	var nonce [16]byte
+	if _, err = rand.Read(nonce[:]); err != nil {
+		return false, err
+	}
+	phrase := "approve " + hex.EncodeToString(nonce[:])
+	if _, err = fmt.Fprintf(os.Stderr, "\nReview the following operation/data carefully:\n%s\nType %s to approve, or anything else to stop: ", terminalJSON(string(b)), phrase); err != nil {
+		return false, err
+	}
+	type line struct {
+		value string
+		err   error
+	}
+	ch := make(chan line, 1)
+	go func() { v, e := reader.ReadSlice('\n'); ch <- line{string(v), e} }()
+	select {
+	case <-ctx.Done():
+		return false, ctx.Err()
+	case v := <-ch:
+		if v.err != nil {
+			return false, errors.New("approval input closed or too long")
+		}
+		return strings.TrimRight(v.value, "\r\n") == phrase, nil
+	}
 }
 func agentTask(path string) (string, error) {
 	st, err := os.Lstat(path)

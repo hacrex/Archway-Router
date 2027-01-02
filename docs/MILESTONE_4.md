@@ -210,3 +210,164 @@ full schema mapping, adversarial evaluations, OS sandbox/network controls,
 persistent resumable state, richer explicit policy/approval UX, parallel
 tool execution and visible desktop integration. B03/B04 deliberately
 remain conservative and human-mediated rather than autonomous.
+
+## B05/B06 — Encrypted agent workspace, profiles and checkpointed workflows
+
+The opt-in `archway agent workspace` CLI adds encrypted local storage for
+agent-specific instructions, model route, execution policy, tool subset,
+budgets, operator-authored memory, reusable workflow definitions, job stage
+state, outputs and metadata. Existing `archway agent run` stays available;
+no desktop design, branding or normal gateway API changes.
+
+### Initialize and define an agent
+
+```sh
+archway agent workspace keygen
+# Set ARCHWAY_AGENT_WORKSPACE_KEY to the generated value in a secure way.
+archway agent workspace init -store ./private-agents
+```
+
+Use a separate 32-byte key (64 hex digits), not a model or gateway API key
+or the knowledge-store key. Keep a secure backup; losing it makes data
+unreadable. The store uses AES-256-GCM, random nonces and authenticated
+format-associated data, a private directory, stable exclusive lock, bounded
+regular-file reads and synced encrypted temporary-file replacement. It opens
+only its own versioned record and refuses to initialize unrelated nonempty
+directories. Unix directory permissions are checked; on Windows the
+operator must restrict ACLs. Windows directory fsync is not portable.
+This is trusted local storage, not protection against someone controlling
+the running OS, access to the key, deletion or restoring an older valid
+encrypted snapshot. Deleting records rewrites the current file, not
+guaranteed secure erasure of old disk blocks/backups. Existing metadata-only
+agent/MCP audit files remain separate and unencrypted.
+
+Example reviewed profile JSON (`profile.json`; adapt the model route and
+tool server/name to the actual local registry):
+
+```json
+{
+  "name": "ops-assistant",
+  "instructions": "Explain the observed evidence, and ask before performing changes.",
+  "gateway": "http://127.0.0.1:8787",
+  "model": "local-route",
+  "execution": "local",
+  "mode": "native",
+  "tools": [{"server": "my-trusted-server", "tool": "example_tool"}],
+  "memory": [],
+  "max_turns": 5,
+  "max_calls": 3,
+  "answer_tokens": 512,
+  "context_bytes": 16384,
+  "total_bytes": 65536,
+  "timeout_seconds": 300
+}
+```
+
+```sh
+archway agent workspace profile-put -store ./private-agents -file ./profile.json
+archway agent workspace memory-add -store ./private-agents -name ops-assistant -file ./note.txt
+archway agent workspace profile-show -store ./private-agents -name ops-assistant
+```
+
+Memory is deliberate operator-written notes (up to eight, 512 UTF-8 bytes
+each), not autonomous ingestion, vector memory or model-generated durable
+facts. Notes and instructions are treated as untrusted/profile context;
+they cannot widen execution permissions. `memory-clear -confirm` removes
+the notes from the current workspace. A profile update or memory change
+invalidates previously pinned jobs; create a fresh reviewed job. Profiles
+require one or more existing allowlisted tools, maximum 24; no tool
+installation or executable launch occurs when saving profiles.
+
+### Reusable workflows and resumable jobs
+
+Example `workflow.json`:
+
+```json
+{
+  "name": "diagnose",
+  "steps": [
+    "Review the configured environment and collect evidence.",
+    "Summarize the prior observation and suggest a remediation plan."
+  ]
+}
+```
+
+```sh
+archway agent workspace workflow-put -store ./private-agents -file ./workflow.json
+archway agent workspace job-create -store ./private-agents -id case-1 \
+  -profile ops-assistant -workflow diagnose -registry ./mcp.json
+archway agent workspace job-run -store ./private-agents -id case-1 \
+  -registry ./mcp.json -audit /absolute/private/audit
+archway agent workspace job-show -store ./private-agents -id case-1
+# Run the same job-run command to execute the next pending stage.
+archway agent workspace list -store ./private-agents
+```
+
+Use ARCHWAY_AGENT_GATEWAY_KEY for actual generation. The job snapshots the
+workflow stage text and binds the entire reviewed profile and selected MCP
+registry to digests. At each invocation it intersects profile tool refs
+with currently enabled live registry servers/allowlists, rechecks the
+selected executable registration, and refuses changed/revoked profiles or
+selected configurations. Unselected tools cannot leak into the agent
+catalog. Workflow edits affect new jobs only. Live executable hash and tool
+advertisement checks remain enforced by B01/B02 at each call.
+
+Each `job-run` executes **one pending stage**, requiring a fresh interactive
+review of the selected profile instructions, route, tool refs, exact task
+context, memory and previous stage output before contacting the model.
+Previous stage output is included as explicitly untrusted JSON data,
+capped at 2 KiB plus a truncation marker; full returned answers are saved
+encrypted, up to 16 KiB. The combined serialized task is limited to 8 KiB;
+over-budget prompts are rejected rather than silently dropping notes.
+The original B03/B04 typed confirmation is still required for each tool
+call and independently for each disclosure. A cloud profile requires
+`-allow-cloud-generation` every run, and `-allow-cloud-tool-output` before
+cloud tool execution/disclosure or forwarding a previous stage's answer.
+A local profile rejects cloud flags. The gateway retains request-time
+local-only/protected checks. No automatic cloud fallback.
+
+Stage lifecycle: pending -> running (synced intent before model contact)
+-> completed (model answer recorded) or blocked (failure, denied tool,
+budget stop, uncertain result). The next invocation resumes only at the
+next pending stage, never replays a running or blocked stage. A process
+interruption leaves running state on disk. After independently checking
+what occurred, the operator may explicitly record a verified outcome
+from a local file and advance without re-execution:
+
+```sh
+archway agent workspace job-resolve -store ./private-agents -id case-1 \
+  -file ./verified-outcome.txt -confirm
+```
+
+An operator resolution is recorded distinctly as operator_resolved;
+neither resolution nor a model answer proves a remote effect. Do not
+invent success or retry uncertain side effects. Profile drift prevents
+further execution; deletion or explicit new jobs require operator review.
+The lock is held for the entire stage execution, serializing workspace
+commands. A failed checkpoint write requires closing/reopening and
+inspecting the stored state; never automatically retry an uncertain action.
+
+`profile-show`, `workflow-show` and `job-show` intentionally decrypt to stdout.
+`list` and `job-run` print only name/status summaries. To remove current data,
+use `delete -kind profile|workflow|job -name NAME -confirm`. Deleting a
+profile prevents its jobs from running; job snapshots retain workflow
+text independently of workflow deletion. Bounds: 16 profiles, 16 workflow
+templates, 32 jobs, 1–6 stages each, 2 MiB total encrypted record; each
+stage retains its own B03/B04 logical turn/tool/token/byte/time limits.
+Budgets are per stage, not a hard aggregate cost cap.
+
+### Validation and remaining gates
+
+Local tests cover wrong keys and ciphertext tampering, encrypted persistence,
+profile tool intersection, durable running intent, close/reopen/resume,
+completed and interrupted stage replay refusal, manual reconciliation,
+profile/registry drift, revoked tools, memory clearing, cloud consent,
+denied stage review and uncertain failures. A simulated protected loopback
+gateway exercises the actual agent engine across two stages. Existing MCP
+subprocess and gateway regressions remain in the suite.
+
+This is a CLI/backend workspace preview, not visible desktop controls,
+intra-turn checkpoint/resume, autonomous memory extraction, parallel
+workflow scheduler, tamper-proof/rollback-resistant store or OS sandbox.
+Real model/service interoperability, hosted platform validation, stronger
+crash/power-loss durability and adversarial evaluations remain release gates.
