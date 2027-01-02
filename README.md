@@ -415,5 +415,7 @@ store, TXT/Markdown/CSV ingestion and citation-ready chunk ranges.
 Explicit `knowledge index` and `knowledge search` commands now support
 local-first embeddings, authenticated encrypted vector records and bounded
 cosine retrieval; cloud embeddings require explicit per-call consent.
-No document chat is generated yet. See
+The `knowledge ask` command uses protected gateway routes for single-turn
+source-grounded chat with verified quote ranges, hybrid/lexical retrieval
+and separate cloud consent. Offline labeled lexical evaluation is available. See
 [M3 knowledge workspace](docs/MILESTONE_3.md) for commands and limitations.

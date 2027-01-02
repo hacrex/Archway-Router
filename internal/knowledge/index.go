@@ -34,6 +34,8 @@ type SearchHit struct {
 }
 type SearchResult struct {
 	Identity         EmbeddingIdentity `json:"identity"`
+	Mode             string            `json:"mode,omitempty"`
+	ScannedDocuments int               `json:"scanned_documents,omitempty"`
 	IndexedDocuments int               `json:"indexed_documents"`
 	SkippedDocuments int               `json:"skipped_documents"`
 	Hits             []SearchHit       `json:"hits"`
@@ -191,7 +193,22 @@ func (s *Store) removeIndex(id string) error {
 // Search is exact cosine ranking over matching, authenticated index records.
 // It validates index identity and dimensions before sending the query.
 func (s *Store) Search(ctx context.Context, e Embedder, query string, limit int) (SearchResult, error) {
+	return s.search(ctx, e, query, limit, false)
+}
+func (s *Store) HybridSearch(ctx context.Context, e Embedder, query string, limit int) (SearchResult, error) {
+	return s.search(ctx, e, query, limit, true)
+}
+func (s *Store) search(ctx context.Context, e Embedder, query string, limit int, hybrid bool) (SearchResult, error) {
 	out := SearchResult{Identity: e.Identity(), Hits: []SearchHit{}}
+	var lexical []SearchHit
+	if hybrid {
+		out.Mode = "hybrid_rrf"
+	}
+	rankingLimit := limit
+	if hybrid {
+		rankingLimit = 20
+	}
+	terms := queryTerms(query)
 	if !validIdentity(out.Identity) || limit < 1 || limit > 20 || len(query) > 8192 || !validText(query) || strings.TrimSpace(query) == "" {
 		return out, errors.New("invalid semantic search query or limit")
 	}
@@ -274,10 +291,18 @@ func (s *Store) Search(ctx context.Context, e Embedder, query string, limit int)
 				}
 				return out.Hits[i].Score > out.Hits[j].Score
 			})
-			if len(out.Hits) > limit {
-				out.Hits = out.Hits[:limit]
+			if len(out.Hits) > rankingLimit {
+				out.Hits = out.Hits[:rankingLimit]
+			}
+			if hybrid {
+				if lexicalScore := keywordScore(c.Text, terms); lexicalScore > 0 {
+					lexical = topHits(lexical, SearchHit{Chunk: c, Score: lexicalScore}, 20)
+				}
 			}
 		}
+	}
+	if hybrid {
+		out.Hits = fuseRanks(out.Hits, lexical, limit)
 	}
 	return out, nil
 }

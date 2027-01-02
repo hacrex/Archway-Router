@@ -176,6 +176,11 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request, k *auth.Ke
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	private := r.Header.Get("X-Archway-Require-Protected") == "1"
+	if private && !s.Router.Protected(k) {
+		writeErr(w, 403, "permission_denied", "protected gateway or client policy required")
+		return
+	}
 	if r.Header.Get("X-Archway-Require-Local") == "1" && s.Router.NetworkPolicy() != egress.LocalOnly && k.NetworkPolicy != egress.LocalOnly {
 		writeErr(w, 403, "permission_denied", "local-only gateway or client policy required")
 		return
@@ -199,6 +204,14 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		return
 	}
 
+	// Private RAG requests must preserve their complete source context and
+	// cannot bypass operator trimming caps.
+	if private {
+		if cap, ok := s.Router.TrimTokens(probe.Model); ok && estimateTokens(raw) > cap {
+			writeErr(w, 413, "context_limit", "private request exceeds route context limit")
+			return
+		}
+	}
 	// Only metadata is logged: never headers, keys or message content.
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: probe.Model, Stream: probe.Stream}
 	rec.BodyID = s.logBody(k, probe.Model, raw)

@@ -114,12 +114,13 @@ func (r *Router) Models(ctx context.Context, provider string) ([]string, error) 
 // RouteCapabilities is a configuration snapshot for an authorized logical
 // model name. It makes no provider calls and exposes no upstream URLs or keys.
 type RouteCapabilities struct {
-	Model                 string            `json:"model"`
-	RequireKnown          bool              `json:"require_known_capabilities"`
-	NetworkPolicy         string            `json:"network_policy"`
-	ClientNetworkPolicy   string            `json:"client_network_policy,omitempty"`
-	RequireLocalSupported bool              `json:"require_local_supported"`
-	Targets               []RouteCapability `json:"targets"`
+	Model                     string            `json:"model"`
+	RequireKnown              bool              `json:"require_known_capabilities"`
+	NetworkPolicy             string            `json:"network_policy"`
+	ClientNetworkPolicy       string            `json:"client_network_policy,omitempty"`
+	RequireProtectedSupported bool              `json:"require_protected_supported"`
+	RequireLocalSupported     bool              `json:"require_local_supported"`
+	Targets                   []RouteCapability `json:"targets"`
 }
 type RouteCapability struct {
 	Execution        string             `json:"execution"`
@@ -146,7 +147,7 @@ func (r *Router) DescribeRouteFor(name string, key *auth.Key) (RouteCapabilities
 	if !ok {
 		return RouteCapabilities{}, false
 	}
-	out := RouteCapabilities{Model: name, RequireKnown: r.requireKnownCapabilities, NetworkPolicy: r.NetworkPolicy(), RequireLocalSupported: true, Targets: []RouteCapability{}}
+	out := RouteCapabilities{Model: name, RequireKnown: r.requireKnownCapabilities, NetworkPolicy: r.NetworkPolicy(), RequireLocalSupported: true, RequireProtectedSupported: true, Targets: []RouteCapability{}}
 	if key != nil {
 		out.ClientNetworkPolicy = key.NetworkPolicy
 	}

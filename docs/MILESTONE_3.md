@@ -123,12 +123,77 @@ unvalidated beyond simulated endpoint contracts.
 Reference: https://docs.ollama.com/api/embed and
 https://docs.ollama.com/api/openai-embeddings.
 
-## Planned next batches
+## B05/B06 — Private RAG and hybrid retrieval
 
-| Batch | Scope |
-|---|---|
-| B05 | Gateway-backed document chat with source ranges and explicit cloud consent |
-| B06 | Hybrid lexical/vector retrieval, evaluation, prompt-injection defenses, privacy tests |
+Existing semantic search is unchanged by default. Hybrid search uses top-20
+semantic and Unicode keyword candidates from matching authenticated indexes
+and reciprocal rank fusion (k=60). The lexical-only mode scans authenticated
+documents, including unindexed documents, with no embedding request, using
+unique query-term coverage; it is not BM25, stemming or semantic tokenization.
+Both obey the 4096-chunk/vector and 20-result bounds. Hybrid deliberately
+does not mix indexes from different embedding identities. Returned scores
+have mode-specific semantics, not calibrated relevance probabilities.
+
+```sh
+archway knowledge search -store ./knowledge -model EMBEDDING_MODEL -retrieval hybrid -query "payment policy"
+archway knowledge search -store ./knowledge -retrieval lexical -query "payment policy"
+archway knowledge ask -store ./knowledge -model EMBEDDING_MODEL -gateway http://127.0.0.1:8787 -chat-model ROUTE -query "When is payment due?"
+archway knowledge ask -store ./knowledge -retrieval lexical -gateway http://127.0.0.1:8787 -chat-model ROUTE -query "When is payment due?"
+```
+
+Ask is a single-turn operator CLI, not a new visible UI or persistent chat
+history. Set ARCHWAY_KNOWLEDGE_GATEWAY_KEY to a separate scoped gateway
+client key. Default generation requires an authorized **local_only** gateway
+or client policy, advertised require-local and require-protected support,
+and classified loopback targets. Cloud-capable generation requires
+-allow-cloud-generation per invocation, independently of cloud embedding
+consent (-execution cloud -allow-cloud). It still requires a protected
+gateway/client policy (local_only, cloud_only or hybrid) and classified
+targets. The gateway repeats policy checks on the actual chat request and
+protected requests disable gateway body logging. The protected request
+header also rejects over-limit route trimming rather than discarding
+supporting messages. Legacy/older gateways fail closed before source text
+is sent. Existing clients and normal chat contracts are unchanged.
+Loopback provider egress, upstream retention, and model truthfulness cannot
+be proven by Archway. Cloud calls may incur charges.
+
+The generator sends only selected numbered excerpts and question, not
+source filenames/paths or database contents. It uses no tools or arbitrary
+file access. Whole excerpts are selected under a configurable request-byte
+budget (default 16 KiB; 1–32 KiB) and 12-source limit; answer tokens default
+512 (64–2048). Advertised route input/context/output limits tighten the
+budget; bytes are a conservative heuristic, not exact tokenizer counts.
+Gateway route trimming limits remain authoritative. No context-fitting
+source or no lexical hits yields a standardized abstention without model
+generation. The system message explicitly treats excerpts as untrusted
+data; the model response must be bounded JSON containing an answer,
+insufficient flag and exact source-number/quote pairs. Unknown, invented,
+empty or nonmatching quotes, tool calls and incomplete responses are
+rejected. Source filenames, IDs, exact byte spans and inclusive LF lines
+are mapped back locally. This verifies references, not claim entailment;
+a model can still be influenced by malicious text or make unsupported
+claims with real quotes. Do not present it as an injection-proof system.
+
+Offline lexical evaluation uses a local labeled JSON fixture (1–50 cases,
+max 256 KiB, document IDs from knowledge list), with recall@k over unique
+relevant documents, first-relevant-chunk MRR and hit rate@k. Chunk-level
+ranking can return several chunks from one document. For example:
+
+```json
+[{"query":"payment policy","relevant_document_ids":["DOCUMENT_ID"]}]
+```
+```sh
+archway knowledge evaluate -store ./knowledge -file ./labels.json -limit 5
+```
+
+Synthetic fixtures exercise hybrid ranking, Unicode lexical matching,
+abstention, context bounds, exact citations, model response validation,
+gateway policy and route trimming. Real corpus/model semantic relevance,
+generation quality, adversarial prompt-injection evaluations and device
+performance remain release gates. No real provider calls were performed.
+
+## Remaining release gates
+
 
 PDF/DOCX extraction, OCR, richer format-aware parsing, semantic/token-based
 chunking, and visible document controls are follow-on work; do not claim
