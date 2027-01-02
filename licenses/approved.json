@@ -20,6 +20,6 @@
   },
   "project_license": "MIT",
   "project_license_sha256": "aeca37765644a982c364e4d83e82ddf5781da127bf919d881db1809f1eeab8a9",
-  "reviewed_toolchain": "go1.24.13",
+  "reviewed_toolchain": "go1.26.12",
   "schema": 1
 }

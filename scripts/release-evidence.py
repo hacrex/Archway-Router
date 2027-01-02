@@ -61,6 +61,7 @@ def read_inventory(target):
         imports.append(path)
     goroot = Path(run("go", "env", "GOROOT", env=env))
     version = run("go", "env", "GOVERSION", env=env)
+    require(version == POLICY["reviewed_toolchain"], f"unreviewed Go toolchain: {version}")
     versions = {}
     for line in (goroot / "src/vendor/modules.txt").read_text().splitlines():
         if line.startswith("# "):

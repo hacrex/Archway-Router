@@ -31,6 +31,11 @@ The newly bounded idle wait affects intentionally idle streams; set response_idl
 - Opt-in local-only, cloud-only and hybrid provider policy, scoped client keys, DNS/IP-pinned HTTP transport, credential lifecycle hardening and privacy-sensitive metadata logging. See [Network policy](NETWORK_POLICY.md).
 - Reviewed Go runtime/license inventory, SPDX per-platform binary SBOMs, archive verification, immutable workflow action refs, vulnerability gate and release/OCI provenance workflow. See [License and provenance](LICENSE_AND_PROVENANCE.md).
 
+## Toolchain security remediation
+
+- CI run 53185936556 failed on 30 reachable Go standard-library vulnerabilities. Upgrade build, CI and container compiler to Go 1.26.12 (security release 2026-12-08), retaining the Go 1.24 module language baseline. Official Linux toolchain checksum verified; all previously reviewed notice hashes and six target dependency graphs remain valid. The license gate now also enforces the reviewed compiler version.
+- Hosted CI and vulnerability scan must pass before merging.
+
 ## Remaining Milestone 0 gates
 
 - B01: extend baseline into explicit golden fixtures for every API, CLI and Docker invocation.

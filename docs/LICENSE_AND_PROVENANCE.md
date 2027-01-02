@@ -6,7 +6,7 @@
 - Go module: github.com/example/archway, go 1.24. No project external Go
   modules, go.sum, npm package manifest or bundled third-party AI runtime in
   this release. The admin HTML, JS, CSS remain embedded source.
-- Go 1.24.13 runtime and standard library: BSD-3-Clause with Go patent notice.
+- Go 1.26.12 runtime and standard library: BSD-3-Clause with Go patent notice.
   The toolchain separately bundles golang.org/x/crypto, x/net, x/sys and x/text
   under BSD-3-Clause; exact versions and actually imported packages vary by
   target and come from the toolchain. BoringSSL notices are included
@@ -58,7 +58,7 @@ GitHub artifact attestations replace the previous unverified Sigstore action
 reference; these are not detached OS code signatures. A repository/plan that
 cannot use attestations will fail the publication gate.
 
-The release toolchain is pinned to the locally reviewed 1.24.13 to avoid
+The release toolchain is pinned to the locally reviewed 1.26.12 to avoid
 silent differences; the vulnerability gate intentionally fails on findings.
 Go's security support is version-dependent: update to a supported, reviewed
 toolchain and repeat the evidence and vulnerability checks before production

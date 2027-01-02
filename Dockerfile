@@ -1,4 +1,4 @@
-ARG GO_IMAGE=golang:1.24.13
+ARG GO_IMAGE=golang:1.26.12
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot
 FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 ARG TARGETOS
