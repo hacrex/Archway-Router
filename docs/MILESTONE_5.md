@@ -296,3 +296,76 @@ grounding and independent verification, persistent contextual chat history,
 automated memory extraction (only with consent), parallel collaboration,
 multimodal execution and visible desktop integration. Next B05/B06 can add
 bounded multimodal and productivity workflows without redesigning UI.
+
+## B05/B06 — Multimodal intelligence and productivity workspace
+
+A protected, one-turn productivity engine is shared by the Go CLI and the
+existing desktop/web workspace. Built-in immutable templates cover
+summarization, action-item extraction, research-evidence review, drafting and
+image analysis. Templates do not browse, run tools, modify files, access RAG
+stores or schedule background actions; use the existing contextual/RAG and
+agent workflows for those separate capabilities.
+
+```sh
+archway intelligence productivity list
+archway intelligence productivity run -template action-items \
+  -task-file ./meeting-notes.txt -candidates local-general \
+  -gateway http://127.0.0.1:8787
+archway intelligence productivity run -template image-analysis \
+  -task-file ./question.txt -image ./diagram.png -candidates local-vision \
+  -gateway http://127.0.0.1:8787
+```
+
+Use `ARCHWAY_INTELLIGENCE_GATEWAY_KEY` with a scoped client key. The CLI requires
+an interactive terminal and an explicit review of the template, system
+instructions, prompt, selected route, policy, and sanitized image metadata
+before generation. Existing `intelligence plan -task vision` remains a
+metadata-only plan with its original handler value; `intelligence run` does
+not accept implicit media. The new command is the explicit image path.
+
+The workspace adds one Productivity navigation button and a dialog using
+existing UI controls. It uses the currently selected model route, retrieves
+the same template catalog, and presents a preview before sending. The
+loopback bridge validates the request, sanitizes the image and resolves the
+route without generation; an explicit user confirmation sends the same
+inputs and the preview digest. The server recomputes the digest from the
+review, rejects a changed review, and rechecks route capabilities before
+sending. This digest binds the displayed review, not an authentication
+credential or single-use server token. Existing host/origin/client-key
+requirements remain; the normal chat API is unchanged. Closing the dialog
+cancels the client request and clears the session-only controls/result.
+The image, prompt and result are not automatically saved to conversation
+history; cancellation does not guarantee reversal of upstream inference.
+
+### Media, privacy and bounds
+
+- Exactly one explicitly selected local JPEG/PNG, at most 512 KiB input
+  and sanitized output, up to 2048 pixels on each side. Decode before sending,
+  re-encode pixels to remove metadata and appended content, transmit only an
+  inline data URL. No network URLs, SVG, animated formats, audio, video,
+  standalone OCR or PDF processing. Re-encoding may change JPEG quality and
+  discard image orientation/metadata; sensitive information visible in the
+  pixels is not redacted.
+- Route requires positively declared adapter and effective chat/vision
+  support across authorized targets. No model/provider fallback outside the
+  selected logical route; gateway policies and existing target routing remain.
+- Enforced local-only by default. Cloud generation needs
+  `-allow-cloud-generation`, and any image sent over a cloud-authorized
+  route additionally needs `-allow-cloud-image` (equivalent separate desktop
+  choices). Hybrid policy is not proof of offline execution.
+- Nonempty UTF-8 prompt up to 8 KiB; serialized text must also fit the
+  existing context-byte budget, excluding the separately bounded media
+  payload. Full gateway capability and conservative trim/budget checks still
+  apply, including any rejection due to base64 size. No claim of exact visual
+  token budgeting. Workspace uses 8 KiB text and 512 requested output tokens.
+- Responses must be complete, single assistant text answers with no tool calls.
+  No automatic persistence, external uploads, or browser-side remote image
+  loading. All data passing to a selected inference provider remains subject
+  to that provider/runtime's retention behavior.
+
+Tests cover sanitized media, unsupported formats/dimensions, symlink rejection
+where supported, template execution, no generation on denied review, route
+drift, unknown capabilities, separate cloud consent, actual Go gateway
+multimodal transport to a simulated local provider, workspace origin/key
+guards, preview-only metadata and changed-review rejection. Live model
+vision quality and cross-provider interoperability remain unverified.

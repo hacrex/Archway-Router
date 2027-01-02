@@ -43,7 +43,7 @@ func (c *Client) Run(ctx context.Context, o Options, prompt string, opts RunOpti
 		return res, err
 	}
 	if handler == "plan-only" {
-		return res, errors.New("vision is planning only in this batch")
+		return res, errors.New("vision requires an explicit image through intelligence productivity")
 	}
 	if handler == "rag" && (opts.Store == nil || opts.Limit < 1 || opts.Limit > 20) {
 		return res, errors.New("document task requires a knowledge store and valid retrieval limit")

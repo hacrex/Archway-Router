@@ -20,9 +20,11 @@ import (
 
 const intelligenceUsage = `archway intelligence <plan|run> [flags]
 archway intelligence collaborate help   compare, review and synthesize models
+archway intelligence productivity list  reusable task templates
+archway intelligence productivity run   approved text or image task
 archway intelligence contextual help    one model with reviewed memory/documents
   -task CLASS             chat, code, reasoning, structured, document,
-                          agent (native tools), agent-json, vision (plan only)
+                          agent (native tools), agent-json, vision (plan; use productivity for execution)
   -candidates A,B         explicitly reviewed logical model routes, ordered
   -gateway URL            numeric HTTP loopback Archway gateway
   -context-bytes N        request byte ceiling (default 8192)
@@ -50,6 +52,9 @@ func intelligenceCmd(args []string) error {
 		return err
 	}
 	action := args[0]
+	if action == "productivity" {
+		return productivityCmd(args[1:])
+	}
 	if action == "collaborate" || action == "contextual" {
 		return collaborationCmd(args[1:], action == "contextual")
 	}

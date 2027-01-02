@@ -451,3 +451,9 @@ each outgoing payload. `archway intelligence contextual help` uses one
 model with selected encrypted profile memory and local lexical document
 context. No automatic cloud sharing or durable memory extraction. See
 [M5 collaboration and contextual intelligence](docs/MILESTONE_5.md).
+
+`archway intelligence productivity list` and `productivity run` add reviewed
+text templates and bounded PNG/JPEG image analysis through protected routes.
+The existing workspace includes a session-only Productivity dialog with
+explicit preview/confirmation and separate cloud-image consent. See
+[M5 media and productivity limits](docs/MILESTONE_5.md#b05b06--multimodal-intelligence-and-productivity-workspace).

@@ -64,7 +64,7 @@ async function api(path, options = {}, key = state.key) {
   const headers = { "X-Archway-Workspace": "1" };
   if (key) headers.Authorization = "Bearer " + key;
   if (options.body) headers["Content-Type"] = "application/json";
-  if(path==="/api/chat" && $("require-local").checked)headers["X-Archway-Require-Local"]="1";
+  if((path==="/api/chat" || path==="/api/productivity") && $("require-local").checked)headers["X-Archway-Require-Local"]="1";
   return fetch(path, { ...options, headers, cache: "no-store", credentials: "omit", redirect: "error" });
 }
 function messageForStatus(status) {
@@ -428,3 +428,78 @@ function wireDesktop(){
   $("stop-gateway").addEventListener("click",()=>action(async()=>{const result=await desktopCall("stopGateway");if(!result.owned)disconnect();}));
   refreshDesktop();
 }
+
+function wireProductivity(){
+  let templates=[],controller=null,epoch=0,decide=null;
+  const dialog=$("productivity-dialog"), form=$("productivity-form"), pick=$("productivity-template");
+  const status=$("productivity-status"), result=$("productivity-result"), run=$("productivity-run");
+  function selected(){
+    const t=templates.find(t=>t.id===pick.value), vision=t?.task==="vision";
+    text($("productivity-instruction"),t?.instruction||"");
+    $("productivity-image-field").hidden=!vision;
+    $("productivity-cloud-image-field").hidden=!vision;
+    if(!vision){$("productivity-image").value="";$("productivity-cloud-image").checked=false;}
+  }
+  function clear(){
+    form.reset();for(const n of form.querySelectorAll("input,select,textarea"))n.disabled=false;$("productivity-review").value="";$("productivity-review").hidden=true;$("productivity-review-actions").hidden=true;result.value="";result.hidden=true;text(status,"");run.disabled=false;selected();
+  }
+  $("productivity-nav").addEventListener("click",async()=>{
+    if(!state.key){openSettings();return;}
+    const model=$("model-picker").value;if(!model){notice("Select a model route first.",true);return;}
+    if(state.pending||historyBusy)return;
+    closeSidebar();clear();text($("productivity-route"),"Selected route: "+model);
+    $("productivity-cloud").disabled=$("require-local").checked;
+    $("productivity-cloud-image").disabled=$("require-local").checked;
+    dialog.showModal();const attempt=++epoch;run.disabled=true;
+    try{
+      const res=await api("/api/productivity/templates",{signal:AbortSignal.timeout(10000)});
+      if(!res.ok)throw new Error(messageForStatus(res.status));
+      const list=await res.json();
+      if(attempt!==epoch)return;
+      if(!Array.isArray(list))throw new Error("Invalid template list.");
+      templates=list;pick.replaceChildren(...templates.map(t=>option(t.id,t.name)));selected();run.disabled=false;
+    }catch(e){if(attempt===epoch)text(status,e.message);}
+  });
+  pick.addEventListener("change",selected);
+  $("productivity-cloud").addEventListener("change",()=>{if(!$("productivity-cloud").checked)$("productivity-cloud-image").checked=false;});
+  $("productivity-close").addEventListener("click",()=>dialog.close());
+  dialog.addEventListener("close",()=>{epoch++;controller?.abort();controller=null;decide?.(false);decide=null;clear();});
+  $("productivity-approve").addEventListener("click",()=>decide?.(true));
+  $("productivity-deny").addEventListener("click",()=>decide?.(false));
+  form.addEventListener("submit",async e=>{
+    e.preventDefault();if(controller||!state.key||!$("model-picker").value)return;
+    const template=templates.find(t=>t.id===pick.value);if(!template)return;
+    const prompt=$("productivity-prompt").value,model=$("model-picker").value,key=state.key;
+    const file=$("productivity-image").files[0], vision=template.task==="vision";
+    if(vision&&(!file||file.size>512*1024||file.size===0)){text(status,"Select a PNG/JPEG of 1–512 KiB.");return;}
+    if($("productivity-cloud-image").checked&&!$("productivity-cloud").checked){text(status,"Cloud image disclosure also requires cloud generation consent.");return;}
+    const payload={model,template:template.id,prompt,allow_cloud_generation:$("productivity-cloud").checked&&!$("require-local").checked,allow_cloud_image:vision&&$("productivity-cloud-image").checked&&!$("require-local").checked};
+    const attempt=++epoch;controller=new AbortController();const signal=controller.signal;run.disabled=true;result.hidden=true;result.value="";
+    const inputs=[pick,$("productivity-prompt"),$("productivity-image"),$("productivity-cloud"),$("productivity-cloud-image")];
+    inputs.forEach(n=>n.disabled=true);
+    try{
+      if(vision){const bytes=new Uint8Array(await file.arrayBuffer());let binary="";for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));payload.image=btoa(binary);}
+      async function request(data){
+        const res=await api("/api/productivity",{method:"POST",body:JSON.stringify(data),signal},key);
+        const obj=await res.json();if(!res.ok)throw new Error(obj.error?.message||messageForStatus(res.status));return obj;
+      }
+      text(status,"Checking route and preparing review…");
+      const preview=await request(payload);if(attempt!==epoch||signal.aborted)return;
+      const r=preview.review;if(!r||!preview.review_id)throw new Error("Invalid review.");
+      const review="Route: "+r.plan.selected+" ("+r.plan.execution+")\n\n"+r.system+"\n\n"+r.prompt+(r.image?"\n\nImage: "+file.name+" · "+r.image.mime+" · "+r.image.width+" × "+r.image.height+" · "+r.image.bytes+" bytes\nSHA-256: "+r.image.sha256:"");
+      $("productivity-review").value=review;$("productivity-review").hidden=false;$("productivity-review-actions").hidden=false;
+      text(status,"Review the request before sending.");
+      const approved=await new Promise(resolve=>{decide=resolve;});
+      if(attempt!==epoch||signal.aborted)return;
+      decide=null;$("productivity-review").value="";$("productivity-review").hidden=true;$("productivity-review-actions").hidden=true;
+      if(!approved){text(status,"Not sent.");return;}
+      if(state.key!==key||$("model-picker").value!==model||signal.aborted)throw new Error("Connection or route changed; review again.");
+      text(status,"Generating…");
+      const answer=await request({...payload,review_id:preview.review_id});
+      if(attempt!==epoch||signal.aborted)return;
+      result.value=answer.chat?.answer||"";result.hidden=false;text(status,"Completed through "+answer.plan.selected+" ("+answer.plan.execution+").");
+    }catch(err){if(attempt===epoch&&!signal.aborted)text(status,err.message);}
+    finally{if(attempt===epoch){controller=null;run.disabled=false;inputs.forEach(n=>n.disabled=false);$("productivity-cloud").disabled=$("require-local").checked;$("productivity-cloud-image").disabled=$("require-local").checked;}}
+  });
+}
+wireProductivity();
