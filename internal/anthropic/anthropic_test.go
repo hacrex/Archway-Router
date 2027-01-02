@@ -184,3 +184,18 @@ func TestStreamUpstreamBreakSendsErrorEvent(t *testing.T) {
 		t.Fatalf("err=%v out=%s", err, buf.String())
 	}
 }
+
+func TestTruncatedOrErrorStreamNeverSignalsSuccess(t *testing.T) {
+	for _, input := range []string{
+		"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n\n",
+		"data: [DONE]\n",
+		"data: {\"error\":{\"message\":\"secret upstream diagnostic\"}}\n\ndata: [DONE]\n\n",
+		"data: invalid\n\n",
+	} {
+		var b bytes.Buffer
+		err := NewStreamConverter(&b, nil, "m").Run(strings.NewReader(input))
+		if err == nil || strings.Contains(b.String(), "message_stop") || !strings.Contains(b.String(), "event: error") || strings.Contains(b.String(), "secret upstream diagnostic") {
+			t.Fatalf("err=%v stream=%s", err, b.String())
+		}
+	}
+}

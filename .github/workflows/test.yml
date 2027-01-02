@@ -31,6 +31,23 @@ jobs:
         run: go vet ./...
       - name: go test (with race detector)
         run: go test -race -count=1 ./...
+      - name: Offline API and CLI golden smoke
+        shell: bash
+        run: |
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          go build -buildvcs=false -o "archway-smoke$suffix" ./cmd/archway
+          python scripts/smoke-gateway.py --binary "archway-smoke$suffix"
+  docker-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build local smoke image (no publishing)
+        run: docker build --tag archway-ci-smoke .
+      - name: Validate container gateway and CLI offline
+        run: python3 scripts/smoke-gateway.py --docker-image archway-ci-smoke
   supply-chain:
     runs-on: ubuntu-latest
     steps:

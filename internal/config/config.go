@@ -146,6 +146,7 @@ type Config struct {
 	Retries                int        `json:"retries"`
 	FirstByteTimeoutSec    int        `json:"first_byte_timeout_sec"`
 	ResponseIdleTimeoutSec int        `json:"response_idle_timeout_sec,omitempty"`
+	RequestTimeoutSec      int        `json:"request_timeout_sec,omitempty"` // zero preserves unbounded total upstream duration
 	Breaker                Breaker    `json:"breaker"`
 	Providers              []Provider `json:"providers"`
 	Combos                 []Combo    `json:"combos"`
@@ -245,8 +246,11 @@ func (c *Config) Validate() error {
 	if egress.Protected(c.NetworkPolicy) && c.BodyLogs.Enabled {
 		return fmt.Errorf("config: body logs must be disabled in protected network mode")
 	}
-	if c.ResponseIdleTimeoutSec < 0 || c.FirstByteTimeoutSec < 0 {
+	if c.ResponseIdleTimeoutSec < 0 || c.FirstByteTimeoutSec < 0 || c.RequestTimeoutSec < 0 {
 		return fmt.Errorf("config: timeout values cannot be negative")
+	}
+	if int64(c.RequestTimeoutSec) > math.MaxInt64/1_000_000_000 {
+		return fmt.Errorf("config: request timeout exceeds duration range")
 	}
 	provs := map[string]bool{}
 	for _, p := range c.Providers {

@@ -45,3 +45,37 @@ The newly bounded idle wait affects intentionally idle streams; set response_idl
 - B05 follow-up: actual offline runtime validation, OS/firewall isolation, OS keychain, broader secret detection and audit tamper protection. Core provider transport and multi-process key writer protections are implemented.
 - B06 follow-up: hosted vulnerability and cross-platform CI results, Docker image SBOM/attestation validation and supported Go toolchain review. Core dependency/license/SBOM/release gate implemented.
 - Windows/macOS CI and existing release workflows must remain green. No desktop dependencies or GUI work in this tranche.
+
+## Final stabilization — initial B02 follow-up
+
+- An optional `request_timeout_sec` bounds total upstream dispatch, retries and response reads; zero (default) preserves existing durations. A deadline before dispatch returns HTTP 504; a deadline after response headers interrupts the original response, never retries or splices. It does not bound upload time, downstream client writes or arbitrary external work.
+- Strict-budget completion now recognizes the correct upstream protocol's terminal event and final usage shape (chat, Responses, native Anthropic). Provider error, failed/incomplete Responses events and wrong-protocol terminal events prevent settlement. The observer does not rewrite existing streams.
+- Remaining: full SSE framing validation, converter truncation behavior, stream health semantics, golden API/CLI/Docker fixtures and live-runtime verification.
+
+## M0 gateway exit criteria — final B01/B02 follow-up
+
+- One shared bounded SSE decoder handles fragmented, multiline, LF/CRLF/CR frames and ignores comments. Only blank-line-dispatched events count. Missing/invalid/oversized terminal events or payload errors retain strict budget reservations. A legitimate Responses `response.incomplete` is a protocol end, but not a successful billing settlement.
+- Translated Anthropic streams emit a generic error, not synthetic successful completion, on incomplete or malformed upstream SSE. Native chat, Responses and Anthropic streams preserve wire bytes; incomplete streams are recorded with `stream_outcome` and do not count as provider successes. Converting streams and native passthrough never retry after dispatch.
+- Circuit health and last-good routing for API streams are finalized at completion, not first byte; transport failures are counted once and cancellation/abandoned reads remain neutral. The selected protocol is bound to the response, even across config reloads.
+- Offline golden smoke tests exercise the compiled CLI (`version`, `check`, `keys create/list/revoke`, `ping`, `stats`, `serve`), authenticated health/model/capability/chat/Responses/embeddings/Messages/count-tokens and admin routes, byte-exact passthrough, and local-only denial. CI runs this on Linux, Windows and macOS and in the built Docker image (Linux host network, no publication).
+- An opt-in live runtime smoke supports already-running Ollama, LM Studio or llama.cpp at numeric loopback. It does not install runtimes, download models or send cloud requests.
+
+### Acceptance commands
+
+```sh
+go vet ./...
+go test -race -count=1 ./...
+go build -buildvcs=false -o archway-smoke ./cmd/archway
+python3 scripts/smoke-gateway.py --binary ./archway-smoke
+python3 scripts/release-evidence.py lint
+sh scripts/build-release.sh dev
+# On Docker-capable Linux, no push:
+docker build --tag archway-ci-smoke .
+python3 scripts/smoke-gateway.py --docker-image archway-ci-smoke
+# Optional: start and load a model in the local runtime first:
+python3 scripts/smoke-gateway.py --binary ./archway-smoke --runtime-base http://127.0.0.1:11434/v1 --runtime-model YOUR_INSTALLED_MODEL
+```
+
+### Explicit release and later milestone dependencies
+
+M0 is the gateway foundation, not certification of every provider or operating system. Real provider billing reconciliation/tariff certification, production journal retention, real model weights/runtime installation and offline/firewall isolation, OS keychain migration, full Gemini modality/tool/streaming support, and live provider/launcher integration remain separate follow-ups. Container publishing, OCI attestations, OS package signing and actual release artifact distribution require a separately approved release. Golden tests cover gateway routes and core CLI; system service installation and third-party client launchers retain existing unit tests, not live OS service certification. Do not claim the optional live-runtime or hosted Docker smoke passed until actually executed.

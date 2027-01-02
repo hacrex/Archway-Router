@@ -37,9 +37,10 @@ type Payload struct {
 	Anthropic []byte       // optional Anthropic-format copy of the same request
 	// SkipPriced drops every target that has a price entry. The budget layer
 	// sets it when a cap is reached but an unpriced (free) target can serve.
-	SkipPriced bool
-	Budget     *budget.Guard
-	ClientKey  *auth.Key
+	SkipPriced  bool
+	Budget      *budget.Guard
+	ClientKey   *auth.Key
+	TrackStream bool // API consumer will report protocol completion
 }
 
 // AllFailedError means every target was tried (or skipped) without success.
@@ -75,11 +76,20 @@ type Combo struct {
 type Outcome struct {
 	Resp   *http.Response
 	Target config.Target
+	Kind   adapter.Kind // actual upstream format, stable across config reload
 	// Trail lists every target considered, in order, ending with the winner
 	// ("groq/m: upstream 500", "deepseek/m: ok"). Length 1 means no fallback.
-	Trail       []string
-	Reservation *budget.Reservation
-	Protected   bool
+	Trail        []string
+	Reservation  *budget.Reservation
+	Protected    bool
+	streamResult func(bool) bool
+}
+
+// FinishStream reports a protocol outcome once. Caller cancellation is neutral.
+func (o *Outcome) FinishStream(success bool) {
+	if o.streamResult != nil {
+		o.streamResult(success)
+	}
 }
 
 type Options struct {
@@ -99,6 +109,7 @@ type Router struct {
 	retries                  int
 	ttfb                     time.Duration
 	idle                     time.Duration
+	requestTimeout           time.Duration
 	sleep                    func(time.Duration)
 	pricing                  map[string]config.Price
 	aliases                  []aliasRule
@@ -191,6 +202,7 @@ func (r *Router) Reload(cfg *config.Config) {
 	r.retries = cfg.Retries
 	r.ttfb = time.Duration(cfg.FirstByteTimeoutSec) * time.Second
 	r.idle = time.Duration(cfg.ResponseIdleTimeoutSec) * time.Second
+	r.requestTimeout = time.Duration(cfg.RequestTimeoutSec) * time.Second
 	if r.idle == 0 {
 		r.idle = 120 * time.Second
 	}
@@ -404,6 +416,24 @@ func (r *Router) Dispatch(ctx context.Context, name string, body []byte) (*Outco
 // targets, keys and retries. Fallback only happens before the first response
 // byte reaches the client, so streams never get spliced.
 func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (*Outcome, error) {
+	r.mu.RLock()
+	timeout := r.requestTimeout
+	r.mu.RUnlock()
+	if timeout <= 0 {
+		return r.dispatchPayload(ctx, name, pl)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	out, err := r.dispatchPayload(ctx, name, pl)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	// Keep the deadline alive until the caller closes the winning response.
+	out.Resp.Body = &respBody{ReadCloser: out.Resp.Body, after: []func(){cancel}}
+	return out, nil
+}
+
+func (r *Router) dispatchPayload(ctx context.Context, name string, pl Payload) (*Outcome, error) {
 	if pl.Kind == "" {
 		pl.Kind = adapter.KindOpenAI
 	}
@@ -421,6 +451,9 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	protected := r.Protected(pl.ClientKey)
 	ordered := combo.Strategy.Order(combo.Targets)
 	for _, t := range ordered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		p := r.prov(t.Provider)
 		if p == nil {
 			reasons = append(reasons, t.String()+": provider removed")
@@ -482,7 +515,18 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 		start := r.now()
 		out, err := r.tryTarget(ctx, p, t, b, kind, t.ReasoningEffort, pl, name, combo.Name, protected)
 		if err == nil {
-			combo.Strategy.Success(t)
+			if out.streamResult == nil {
+				combo.Strategy.Success(t)
+			} else {
+				report := out.streamResult
+				out.streamResult = func(success bool) bool {
+					ok := report(success)
+					if ok && success {
+						combo.Strategy.Success(t)
+					}
+					return ok
+				}
+			}
 			r.lats.record(t, r.now().Sub(start))
 			out.Trail = append(reasons, t.String()+": ok")
 			return out, nil
@@ -580,20 +624,45 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 		code := resp.StatusCode
 		switch {
 		case code >= 200 && code < 300:
-			r.breaker.Success(p.Name)
-			r.noteOK(p.Name)
 			p.Quota.Add(1, 0)
-			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}, onReadError: func(err error) {
-				if ctx.Err() == nil {
-					r.breaker.Failure(p.Name)
-					msg := err.Error()
-					if protected {
-						msg = "protected upstream read failed"
+			var finishOnce sync.Once
+			finish := func(success, neutral bool, msg string) bool {
+				reported := false
+				finishOnce.Do(func() {
+					if neutral || ctx.Err() != nil {
+						r.breaker.Neutral(p.Name)
+						return
 					}
-					r.noteErr(p.Name, msg)
+					reported = true
+					if success {
+						r.breaker.Success(p.Name)
+						r.noteOK(p.Name)
+					} else {
+						r.breaker.Failure(p.Name)
+						r.noteErr(p.Name, msg)
+					}
+				})
+				return reported
+			}
+			out := &Outcome{Resp: resp, Target: t, Kind: kind, Reservation: reservation, Protected: protected}
+			after := []func(){cancel, release}
+			if pl.TrackStream {
+				out.streamResult = func(success bool) bool {
+					return finish(success, false, "upstream SSE stream incomplete or invalid")
 				}
+				after = append(after, func() { finish(false, true, "") })
+			} else {
+				r.breaker.Success(p.Name)
+				r.noteOK(p.Name)
+			}
+			resp.Body = &respBody{ReadCloser: resp.Body, after: after, onReadError: func(err error) {
+				msg := err.Error()
+				if protected {
+					msg = "protected upstream read failed"
+				}
+				finish(false, false, msg)
 			}}
-			return &Outcome{Resp: resp, Target: t, Reservation: reservation, Protected: protected}, nil
+			return out, nil
 		case code == http.StatusTooManyRequests:
 			p.Keys.Cooldown(idx, retryAfter(resp, now))
 			r.breaker.Neutral(p.Name)
@@ -631,7 +700,7 @@ func (r *Router) tryTarget(ctx context.Context, p *Provider, t config.Target, bo
 			// Other 4xx are the client's problem: pass them through unchanged in legacy mode.
 			r.breaker.Success(p.Name)
 			resp.Body = &respBody{ReadCloser: resp.Body, after: []func(){cancel, release}}
-			return &Outcome{Resp: resp, Target: t, Reservation: reservation, Protected: protected}, nil
+			return &Outcome{Resp: resp, Target: t, Kind: kind, Reservation: reservation, Protected: protected}, nil
 		}
 		cancel()
 		resp.Body.Close()

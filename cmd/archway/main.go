@@ -355,7 +355,9 @@ func seedQuota(rt *router.Router, st store.Store, log *slog.Logger) {
 		if i := strings.Index(r.Target, "/"); i > 0 && r.Status/100 == 2 {
 			req[r.Target[:i]]++
 			tok[r.Target[:i]] += r.TokensIn + r.TokensOut
-			rt.SeedOK(r.Target[:i], r.TS)
+			if r.Err == "" && (!r.Stream || r.StreamOutcome == "" || r.StreamOutcome == "complete") {
+				rt.SeedOK(r.Target[:i], r.TS)
+			}
 		}
 	}
 	for p := range req {

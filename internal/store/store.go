@@ -21,6 +21,7 @@ type Record struct {
 	Status          int       `json:"status"`
 	LatencyMS       int64     `json:"latency_ms"`
 	Stream          bool      `json:"stream"`
+	StreamOutcome   string    `json:"stream_outcome,omitempty"`
 	Bytes           int64     `json:"bytes"`
 	TokensIn        int64     `json:"tokens_in"`
 	TokensOut       int64     `json:"tokens_out"`
