@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+
+	"github.com/example/archway/internal/sse"
 )
 
 const maxTapBody = 4 << 20
@@ -22,8 +24,8 @@ type usageTap struct {
 	stream                                                   bool
 	protocol                                                 streamProtocol
 	body                                                     bytes.Buffer // non-stream: capped copy of the JSON body
-	line                                                     []byte       // stream: current partial SSE line
-	skip                                                     bool         // stream: current line exceeded the cap
+	decoder                                                  sse.Decoder
+	protocolInvalid, framingInvalid, ended                   bool
 	in, out                                                  int64
 	seenIn, seenOut, terminal, finalUsage, invalid, overflow bool
 }
@@ -86,60 +88,63 @@ func (u *usageTap) Write(p []byte) (int, error) {
 		}
 		return len(p), nil
 	}
-	for _, b := range p {
-		if b == '\n' {
-			u.handleLine()
-			u.line, u.skip = u.line[:0], false
-			continue
+	if !u.framingInvalid {
+		if err := u.decoder.Feed(p, u.handleEvent); err != nil {
+			u.framingInvalid = true
 		}
-		if u.skip {
-			continue
-		}
-		if len(u.line) >= 1<<20 {
-			u.skip = true
-			u.overflow = true
-			continue
-		}
-		u.line = append(u.line, b)
 	}
 	return len(p), nil
 }
 
-func (u *usageTap) handleLine() {
-	if u.skip || !bytes.HasPrefix(u.line, []byte("data:")) {
-		return
+func (u *usageTap) handleEvent(event sse.Event) error {
+	data := bytes.TrimSpace(event.Data)
+	if u.ended {
+		u.protocolInvalid = true
+		return nil
 	}
-	data := bytes.TrimSpace(u.line[5:])
 	if bytes.Equal(data, []byte("[DONE]")) {
-		u.terminal = u.protocol == protocolChat
+		u.terminal = u.protocol == protocolChat && (event.Type == "" || event.Type == "message")
+		u.ended = u.terminal
 		if !u.terminal {
-			u.invalid = true
+			u.protocolInvalid = true
 		}
-		return
+		return nil
 	}
 	var e struct {
 		Type  string          `json:"type"`
 		Error json.RawMessage `json:"error"`
 	}
-	if json.Unmarshal(data, &e) != nil {
-		u.invalid = true
-		return
+	if len(data) == 0 || data[0] != '{' || json.Unmarshal(data, &e) != nil {
+		u.protocolInvalid = true
+		return nil
 	}
-	if e.Type == "error" || e.Type == "response.failed" || e.Type == "response.incomplete" || (len(e.Error) > 0 && !bytes.Equal(e.Error, []byte("null"))) {
-		u.invalid = true
+	if event.Type != "" && event.Type != "message" && event.Type != e.Type {
+		u.protocolInvalid = true
+	}
+	if e.Type == "error" || e.Type == "response.failed" || (len(e.Error) > 0 && !bytes.Equal(e.Error, []byte("null"))) {
+		u.protocolInvalid = true
 	}
 	switch e.Type {
+	case "response.incomplete":
+		if u.protocol == protocolResponses {
+			u.ended = true
+			u.invalid = true
+		} else {
+			u.protocolInvalid = true
+		}
 	case "response.completed":
 		if u.protocol == protocolResponses {
 			u.terminal = true
+			u.ended = true
 		} else {
-			u.invalid = true
+			u.protocolInvalid = true
 		}
 	case "message_stop":
 		if u.protocol == protocolAnthropic {
 			u.terminal = true
+			u.ended = true
 		} else {
-			u.invalid = true
+			u.protocolInvalid = true
 		}
 	}
 	if bytes.Contains(data, []byte(`"usage"`)) {
@@ -155,6 +160,7 @@ func (u *usageTap) handleLine() {
 			}
 		}
 	}
+	return nil
 }
 
 // Keep the largest valid count across events. Presence (including explicit
@@ -214,14 +220,18 @@ func (u *usageTap) set(b []byte) {
 }
 
 func (u *usageTap) Complete(embedding bool) bool {
-	return !u.invalid && !u.overflow && u.seenIn && (embedding || u.seenOut) && (!u.stream || (u.terminal && u.finalUsage))
+	return !u.invalid && !u.overflow && !u.protocolInvalid && !u.framingInvalid && u.seenIn && (embedding || u.seenOut) && (!u.stream || (u.terminal && u.finalUsage))
 }
+
+// StreamOK reports a clean protocol end, independent of usage or billing.
+func (u *usageTap) StreamOK() bool { return u.ended && !u.protocolInvalid && !u.framingInvalid }
 
 // Result returns the token counts found, (0, 0) when the provider sent none.
 func (u *usageTap) Result() (in, out int64) {
 	if u.stream {
-		u.handleLine() // last line may lack a trailing newline
-		u.line = u.line[:0]
+		if err := u.decoder.Finish(); err != nil {
+			u.framingInvalid = true
+		}
 	} else if u.body.Len() > 0 && !u.overflow {
 		u.set(u.body.Bytes())
 	}

@@ -146,3 +146,22 @@ func TestUpstreamDeadlineReturnsGatewayTimeout(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.StatusCode, b)
 	}
 }
+
+func TestTapFramingAndTerminalOrdering(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{"data: {\"usage\":\r\ndata: {\"prompt_tokens\":2,\"completion_tokens\":3}}\r\n\r\ndata: [DONE]\r\n\r\n", true},
+		{"data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n", false},
+		{"data: [DONE]\n\ndata: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n", false},
+		{"event: error\ndata: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n", false},
+	} {
+		u := &usageTap{stream: true}
+		u.Write([]byte(tc.body))
+		u.Result()
+		if u.Complete(false) != tc.ok {
+			t.Fatalf("complete=%v body=%q", u.Complete(false), tc.body)
+		}
+	}
+}

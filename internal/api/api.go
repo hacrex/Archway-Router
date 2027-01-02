@@ -236,7 +236,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	if probe.Stream && s.StreamUsage {
 		raw = withStreamUsage(raw)
 	}
-	pl := router.Payload{Kind: adapter.KindOpenAI, Body: raw, SkipPriced: skipPriced}
+	pl := router.Payload{Kind: adapter.KindOpenAI, Body: raw, SkipPriced: skipPriced, TrackStream: probe.Stream}
 	out, err := s.dispatch(r.Context(), k, probe.Model, pl, &rec)
 	if err != nil {
 		var af *router.AllFailedError
@@ -371,7 +371,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 	if msg := s.budgetWarning(); msg != "" {
 		w.Header().Set("X-Archway-Budget-Warning", msg)
 	}
-	pl := router.Payload{Kind: adapter.KindResponses, Body: raw, SkipPriced: skipPriced}
+	pl := router.Payload{Kind: adapter.KindResponses, Body: raw, SkipPriced: skipPriced, TrackStream: probe.Stream}
 	out, err := s.dispatch(r.Context(), k, probe.Model, pl, &rec)
 	if err != nil {
 		var af *router.AllFailedError
@@ -626,6 +626,19 @@ func (s *Server) dispatch(ctx context.Context, k *auth.Key, model string, pl rou
 
 func (s *Server) account(out *router.Outcome, tap *usageTap, rec *store.Record, complete, embedding bool) {
 	rec.TokensIn, rec.TokensOut = tap.Result()
+	if tap.stream {
+		rec.StreamOutcome = "interrupted"
+		if complete {
+			ok := tap.StreamOK()
+			out.FinishStream(ok)
+			if ok {
+				rec.StreamOutcome = "complete"
+			} else {
+				rec.StreamOutcome = "invalid"
+				rec.Err = "upstream SSE stream incomplete or invalid"
+			}
+		}
+	}
 	if out.Reservation != nil {
 		rec.CostUSD = out.Reservation.ReservedUSD()
 		rec.UsageConfidence = "reserved"

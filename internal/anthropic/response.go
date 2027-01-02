@@ -1,12 +1,14 @@
 package anthropic
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
+
+	"github.com/example/archway/internal/sse"
 )
 
 type oaiToolCall struct {
@@ -95,6 +97,7 @@ type StreamConverter struct {
 	finish   string
 	textOpen bool
 	in, out  int64
+	writeErr error
 }
 
 func NewStreamConverter(w io.Writer, flush func(), model string) *StreamConverter {
@@ -106,8 +109,13 @@ func NewStreamConverter(w io.Writer, flush func(), model string) *StreamConverte
 
 func (c *StreamConverter) emit(event string, v any) {
 	b, _ := json.Marshal(v)
-	fmt.Fprintf(c.w, "event: %s\ndata: %s\n\n", event, b)
-	c.flush()
+	if c.writeErr != nil {
+		return
+	}
+	_, c.writeErr = fmt.Fprintf(c.w, "event: %s\ndata: %s\n\n", event, b)
+	if c.writeErr == nil {
+		c.flush()
+	}
 }
 
 func (c *StreamConverter) begin() {
@@ -139,37 +147,63 @@ func (c *StreamConverter) openBlock(block map[string]any) int {
 	return c.idx - 1
 }
 
-// Run consumes the upstream stream. A non-EOF read error means the upstream
-// died mid-stream: an Anthropic error event is sent and the error returned.
+// ErrInvalidStream identifies protocol failures, not downstream write errors.
+var ErrInvalidStream = errors.New("invalid or incomplete upstream SSE stream")
+var errDone = errors.New("SSE terminal received")
+
+// Run converts only complete SSE events; a truncated upstream never emits a
+// synthetic message_stop. The error is intentionally generic (no provider body).
 func (c *StreamConverter) Run(r io.Reader) error {
-	br := bufio.NewReaderSize(r, 64<<10)
-	done := false
-	for !done {
-		line, err := br.ReadBytes('\n')
-		if len(line) > 0 {
-			done = c.handle(bytes.TrimSpace(line))
+	var decoder sse.Decoder
+	buf := make([]byte, 32<<10)
+	interrupt := func(err error) error {
+		c.begin()
+		c.emit("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "upstream stream interrupted"}})
+		if c.writeErr != nil {
+			return c.writeErr
 		}
-		if err != nil {
-			if err != io.EOF {
-				c.begin()
-				c.emit("error", map[string]any{"type": "error", "error": map[string]any{"type": "api_error", "message": "upstream stream interrupted"}})
-				return err
+		return err
+	}
+	for {
+		n, readErr := r.Read(buf)
+		if n > 0 {
+			err := decoder.Feed(buf[:n], func(e sse.Event) error {
+				if c.writeErr != nil {
+					return c.writeErr
+				}
+				if e.Type != "" && e.Type != "message" {
+					return ErrInvalidStream
+				}
+				payload := bytes.TrimSpace(e.Data)
+				if string(payload) == "[DONE]" {
+					return errDone
+				}
+				if err := c.handle(payload); err != nil {
+					return err
+				}
+				return c.writeErr
+			})
+			if c.writeErr != nil {
+				return c.writeErr
 			}
-			break
+			if errors.Is(err, errDone) {
+				c.finishStream()
+				return c.writeErr
+			}
+			if err != nil {
+				return interrupt(ErrInvalidStream)
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				return interrupt(ErrInvalidStream)
+			}
+			return interrupt(readErr)
 		}
 	}
-	c.finishStream()
-	return nil
 }
 
-func (c *StreamConverter) handle(line []byte) (done bool) {
-	if !bytes.HasPrefix(line, []byte("data:")) {
-		return false
-	}
-	payload := bytes.TrimSpace(line[5:])
-	if string(payload) == "[DONE]" {
-		return true
-	}
+func (c *StreamConverter) handle(payload []byte) error {
 	var ch struct {
 		Choices []struct {
 			Delta struct {
@@ -178,16 +212,18 @@ func (c *StreamConverter) handle(line []byte) (done bool) {
 			} `json:"delta"`
 			FinishReason *string `json:"finish_reason"`
 		} `json:"choices"`
-		Usage *oaiUsage `json:"usage"`
+		Usage *oaiUsage       `json:"usage"`
+		Error json.RawMessage `json:"error"`
+		Type  string          `json:"type"`
 	}
-	if json.Unmarshal(payload, &ch) != nil {
-		return false
+	if len(payload) == 0 || payload[0] != '{' || json.Unmarshal(payload, &ch) != nil || (len(ch.Error) > 0 && string(ch.Error) != "null") || ch.Type == "error" {
+		return ErrInvalidStream
 	}
 	if ch.Usage != nil {
 		c.in, c.out = ch.Usage.Prompt, ch.Usage.Completion
 	}
 	if len(ch.Choices) == 0 {
-		return false
+		return nil
 	}
 	d := ch.Choices[0]
 	if d.Delta.Content != nil && *d.Delta.Content != "" {
@@ -222,7 +258,7 @@ func (c *StreamConverter) handle(line []byte) (done bool) {
 	if d.FinishReason != nil && *d.FinishReason != "" {
 		c.finish = *d.FinishReason
 	}
-	return false
+	return nil
 }
 
 func (c *StreamConverter) isTextOpen() bool { return c.textOpen }

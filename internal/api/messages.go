@@ -58,7 +58,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			}
 		}
 	}
-	pl := router.Payload{Kind: adapter.KindOpenAI, Body: oai}
+	pl := router.Payload{Kind: adapter.KindOpenAI, Body: oai, TrackStream: req.Stream}
 	if acceptsAnthropic {
 		pl.Anthropic = raw
 		if err != nil {
@@ -149,7 +149,7 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	// An anthropic-type provider already answers in the Anthropic shape, so its
 	// response is passed through untouched. Converting it would drop thinking
 	// blocks, tool calls and usage.
-	native := s.Router.TargetKind(out.Target) == adapter.KindAnthropic
+	native := out.Kind == adapter.KindAnthropic
 	if native {
 		tap.protocol = protocolAnthropic
 	}
@@ -204,6 +204,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			}, req.Model)
 			if err := sc.Run(src); err != nil {
 				complete = false
+				if errors.Is(err, anthropic.ErrInvalidStream) && r.Context().Err() == nil {
+					out.FinishStream(false)
+				}
 				if r.Context().Err() == nil {
 					rec.Err = "stream interrupted: " + err.Error()
 				}
