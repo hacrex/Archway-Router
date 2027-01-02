@@ -99,6 +99,7 @@ type Router struct {
 	retries                  int
 	ttfb                     time.Duration
 	idle                     time.Duration
+	requestTimeout           time.Duration
 	sleep                    func(time.Duration)
 	pricing                  map[string]config.Price
 	aliases                  []aliasRule
@@ -191,6 +192,7 @@ func (r *Router) Reload(cfg *config.Config) {
 	r.retries = cfg.Retries
 	r.ttfb = time.Duration(cfg.FirstByteTimeoutSec) * time.Second
 	r.idle = time.Duration(cfg.ResponseIdleTimeoutSec) * time.Second
+	r.requestTimeout = time.Duration(cfg.RequestTimeoutSec) * time.Second
 	if r.idle == 0 {
 		r.idle = 120 * time.Second
 	}
@@ -404,6 +406,24 @@ func (r *Router) Dispatch(ctx context.Context, name string, body []byte) (*Outco
 // targets, keys and retries. Fallback only happens before the first response
 // byte reaches the client, so streams never get spliced.
 func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (*Outcome, error) {
+	r.mu.RLock()
+	timeout := r.requestTimeout
+	r.mu.RUnlock()
+	if timeout <= 0 {
+		return r.dispatchPayload(ctx, name, pl)
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	out, err := r.dispatchPayload(ctx, name, pl)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	// Keep the deadline alive until the caller closes the winning response.
+	out.Resp.Body = &respBody{ReadCloser: out.Resp.Body, after: []func(){cancel}}
+	return out, nil
+}
+
+func (r *Router) dispatchPayload(ctx context.Context, name string, pl Payload) (*Outcome, error) {
 	if pl.Kind == "" {
 		pl.Kind = adapter.KindOpenAI
 	}
@@ -421,6 +441,9 @@ func (r *Router) DispatchPayload(ctx context.Context, name string, pl Payload) (
 	protected := r.Protected(pl.ClientKey)
 	ordered := combo.Strategy.Order(combo.Targets)
 	for _, t := range ordered {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		p := r.prov(t.Provider)
 		if p == nil {
 			reasons = append(reasons, t.String()+": provider removed")

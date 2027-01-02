@@ -256,6 +256,9 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			rec.Status = http.StatusGatewayTimeout
+			writeErr(w, rec.Status, "upstream_timeout", "upstream request deadline exceeded")
 		case errors.Is(err, context.Canceled):
 			rec.Status = 499
 		case errors.As(err, &af):
@@ -388,6 +391,9 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			rec.Status = http.StatusGatewayTimeout
+			writeErr(w, rec.Status, "upstream_timeout", "upstream request deadline exceeded")
 		case errors.Is(err, context.Canceled):
 			rec.Status = 499
 		case errors.As(err, &af):
@@ -430,7 +436,7 @@ func (s *Server) responses(w http.ResponseWriter, r *http.Request, k *auth.Key) 
 	var src io.Reader = out.Resp.Body
 	var tap *usageTap
 	if out.Resp.StatusCode/100 == 2 {
-		tap = &usageTap{stream: probe.Stream}
+		tap = &usageTap{stream: probe.Stream, protocol: protocolResponses}
 		src = io.TeeReader(out.Resp.Body, tap)
 	}
 	n, err := copyFlush(w, src)
@@ -515,6 +521,9 @@ func (s *Server) embeddings(w http.ResponseWriter, r *http.Request, k *auth.Key)
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 			writeErr(w, rec.Status, "model_not_found", err.Error())
+		case errors.Is(err, context.DeadlineExceeded):
+			rec.Status = http.StatusGatewayTimeout
+			writeErr(w, rec.Status, "upstream_timeout", "upstream request deadline exceeded")
 		case errors.Is(err, context.Canceled):
 			rec.Status = 499
 		case errors.As(err, &af):

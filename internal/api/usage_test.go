@@ -3,6 +3,10 @@ package api
 import (
 	"io"
 	"net/http"
+	"net/http/httptest"
+	"time"
+
+	"github.com/example/archway/internal/config"
 	"strings"
 	"testing"
 )
@@ -83,5 +87,62 @@ func TestStreamUsageInjectedAndCounted(t *testing.T) {
 	recs, _ := e.st.Recent(1)
 	if !sawOpt || recs[0].TokensIn != 10 || recs[0].TokensOut != 20 {
 		t.Fatalf("sawOpt=%v rec=%+v", sawOpt, recs[0])
+	}
+}
+
+func TestUsageRequiresCorrectProtocolTerminal(t *testing.T) {
+	chat := "data: {\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3}}\n\n"
+	responses := "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":3}}}\n\n"
+	anthropic := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":2}}}\n\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":3}}\n\n"
+	stop := "data: {\"type\":\"message_stop\"}\n\n"
+	done := "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name     string
+		protocol streamProtocol
+		body     string
+		want     bool
+	}{
+		{"chat", protocolChat, chat + done, true},
+		{"chat wrong stop", protocolChat, chat + stop, false},
+		{"chat missing terminal", protocolChat, chat, false},
+		{"chat provider error", protocolChat, chat + "data: {\"error\":{\"message\":\"failed\"}}\n\n" + done, false},
+		{"responses", protocolResponses, responses, true},
+		{"responses wrong terminal", protocolResponses, chat + done, false},
+		{"responses failed", protocolResponses, "data: {\"type\":\"response.failed\"}\n\n" + responses, false},
+		{"anthropic", protocolAnthropic, anthropic + stop, true},
+		{"anthropic wrong terminal", protocolAnthropic, anthropic + done, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &usageTap{stream: true, protocol: tc.protocol}
+			for i := range []byte(tc.body) {
+				u.Write([]byte(tc.body[i : i+1]))
+			}
+			u.Result()
+			if got := u.Complete(false); got != tc.want {
+				t.Fatalf("complete=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestUpstreamDeadlineReturnsGatewayTimeout(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.Copy(io.Discard, r.Body)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(4 * time.Second):
+		}
+	}))
+	defer up.Close()
+	e := setupWithConfig(t, &config.Config{
+		RequestTimeoutSec: 1,
+		Providers:         []config.Provider{{Name: "p", Type: "openai", BaseURL: up.URL}},
+		Combos:            []config.Combo{{Name: "hermes", Targets: []config.Target{{Provider: "p", Model: "m"}}}},
+	})
+	resp := e.post(t, e.token, `{"model":"hermes"}`)
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusGatewayTimeout || !strings.Contains(string(b), "upstream_timeout") {
+		t.Fatalf("status=%d body=%s", resp.StatusCode, b)
 	}
 }

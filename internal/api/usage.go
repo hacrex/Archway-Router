@@ -8,10 +8,19 @@ import (
 
 const maxTapBody = 4 << 20
 
+type streamProtocol uint8
+
+const (
+	protocolChat streamProtocol = iota
+	protocolResponses
+	protocolAnthropic
+)
+
 // usageTap watches the response bytes as they stream to the client and pulls
 // out the OpenAI "usage" object. It never alters or delays the stream.
 type usageTap struct {
 	stream                                                   bool
+	protocol                                                 streamProtocol
 	body                                                     bytes.Buffer // non-stream: capped copy of the JSON body
 	line                                                     []byte       // stream: current partial SSE line
 	skip                                                     bool         // stream: current line exceeded the cap
@@ -102,25 +111,46 @@ func (u *usageTap) handleLine() {
 	}
 	data := bytes.TrimSpace(u.line[5:])
 	if bytes.Equal(data, []byte("[DONE]")) {
-		u.terminal = true
+		u.terminal = u.protocol == protocolChat
+		if !u.terminal {
+			u.invalid = true
+		}
 		return
 	}
 	var e struct {
-		Type string `json:"type"`
+		Type  string          `json:"type"`
+		Error json.RawMessage `json:"error"`
 	}
 	if json.Unmarshal(data, &e) != nil {
 		u.invalid = true
 		return
 	}
-	if e.Type == "response.completed" || e.Type == "message_stop" {
-		u.terminal = true
+	if e.Type == "error" || e.Type == "response.failed" || e.Type == "response.incomplete" || (len(e.Error) > 0 && !bytes.Equal(e.Error, []byte("null"))) {
+		u.invalid = true
+	}
+	switch e.Type {
+	case "response.completed":
+		if u.protocol == protocolResponses {
+			u.terminal = true
+		} else {
+			u.invalid = true
+		}
+	case "message_stop":
+		if u.protocol == protocolAnthropic {
+			u.terminal = true
+		} else {
+			u.invalid = true
+		}
 	}
 	if bytes.Contains(data, []byte(`"usage"`)) {
 		u.set(data)
 		var obj usageObj
 		if json.Unmarshal(data, &obj) == nil {
 			f := obj.fields()
-			if f != nil && (f.Output != nil || f.Completion != nil) && (e.Type == "message_delta" || e.Type == "response.completed" || e.Type == "" || e.Type == "chat.completion.chunk") {
+			validFinal := (u.protocol == protocolChat && (e.Type == "" || e.Type == "chat.completion.chunk")) ||
+				(u.protocol == protocolResponses && e.Type == "response.completed") ||
+				(u.protocol == protocolAnthropic && e.Type == "message_delta")
+			if f != nil && (f.Output != nil || f.Completion != nil) && validFinal {
 				u.finalUsage = true
 			}
 		}

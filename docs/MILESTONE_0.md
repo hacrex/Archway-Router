@@ -45,3 +45,9 @@ The newly bounded idle wait affects intentionally idle streams; set response_idl
 - B05 follow-up: actual offline runtime validation, OS/firewall isolation, OS keychain, broader secret detection and audit tamper protection. Core provider transport and multi-process key writer protections are implemented.
 - B06 follow-up: hosted vulnerability and cross-platform CI results, Docker image SBOM/attestation validation and supported Go toolchain review. Core dependency/license/SBOM/release gate implemented.
 - Windows/macOS CI and existing release workflows must remain green. No desktop dependencies or GUI work in this tranche.
+
+## Final stabilization — initial B02 follow-up
+
+- An optional `request_timeout_sec` bounds total upstream dispatch, retries and response reads; zero (default) preserves existing durations. A deadline before dispatch returns HTTP 504; a deadline after response headers interrupts the original response, never retries or splices. It does not bound upload time, downstream client writes or arbitrary external work.
+- Strict-budget completion now recognizes the correct upstream protocol's terminal event and final usage shape (chat, Responses, native Anthropic). Provider error, failed/incomplete Responses events and wrong-protocol terminal events prevent settlement. The observer does not rewrite existing streams.
+- Remaining: full SSE framing validation, converter truncation behavior, stream health semantics, golden API/CLI/Docker fixtures and live-runtime verification.

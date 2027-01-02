@@ -518,3 +518,47 @@ func TestReloadIsRaceFree(t *testing.T) {
 	close(stop)
 	wg.Wait()
 }
+
+func TestTotalRequestDeadlineNoFallback(t *testing.T) {
+	first, firstHits := fake(t, func(w http.ResponseWriter, req *http.Request) {
+		io.Copy(io.Discard, req.Body)
+		select {
+		case <-req.Context().Done():
+		case <-time.After(4 * time.Second):
+		}
+	})
+	second, secondHits := fake(t, ok("fallback"))
+	cfg := cfgFor("priority", []config.Provider{
+		{Name: "a", Type: "openai", BaseURL: first.URL},
+		{Name: "b", Type: "openai", BaseURL: second.URL},
+	}, config.Target{Provider: "a", Model: "m"}, config.Target{Provider: "b", Model: "m"})
+	cfg.RequestTimeoutSec = 1
+	r := newRouter(cfg, newClock())
+	_, err := r.Dispatch(context.Background(), "c", []byte(reqBody))
+	if !errors.Is(err, context.DeadlineExceeded) || atomic.LoadInt32(firstHits) != 1 || atomic.LoadInt32(secondHits) != 0 {
+		t.Fatalf("error=%v first=%d second=%d", err, atomic.LoadInt32(firstHits), atomic.LoadInt32(secondHits))
+	}
+}
+
+func TestTotalRequestDeadlineAfterFirstByte(t *testing.T) {
+	first, _ := fake(t, func(w http.ResponseWriter, req *http.Request) {
+		fmt.Fprint(w, "first")
+		w.(http.Flusher).Flush()
+		select {
+		case <-req.Context().Done():
+		case <-time.After(4 * time.Second):
+		}
+	})
+	cfg := cfgFor("priority", []config.Provider{{Name: "a", Type: "openai", BaseURL: first.URL}}, config.Target{Provider: "a", Model: "m"})
+	cfg.RequestTimeoutSec = 1
+	r := newRouter(cfg, newClock())
+	out, err := r.Dispatch(context.Background(), "c", []byte(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Resp.Body.Close()
+	b, err := io.ReadAll(out.Resp.Body)
+	if string(b) != "first" || err == nil {
+		t.Fatalf("body=%q err=%v", b, err)
+	}
+}

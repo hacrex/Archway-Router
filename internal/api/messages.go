@@ -106,6 +106,8 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			rec.Status = http.StatusBadRequest
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
+		case errors.Is(err, context.DeadlineExceeded):
+			rec.Status = http.StatusGatewayTimeout
 		case errors.Is(err, context.Canceled):
 			rec.Status = 499
 		case errors.As(err, &af):
@@ -148,6 +150,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	// response is passed through untouched. Converting it would drop thinking
 	// blocks, tool calls and usage.
 	native := s.Router.TargetKind(out.Target) == adapter.KindAnthropic
+	if native {
+		tap.protocol = protocolAnthropic
+	}
 
 	complete := true
 	if !req.Stream {
