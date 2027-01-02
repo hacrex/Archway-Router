@@ -24,6 +24,7 @@ import (
 	"github.com/example/archway/internal/auth"
 	"github.com/example/archway/internal/budget"
 	"github.com/example/archway/internal/config"
+	"github.com/example/archway/internal/localruntime"
 	"github.com/example/archway/internal/managed"
 	"github.com/example/archway/internal/router"
 	"github.com/example/archway/internal/store"
@@ -131,6 +132,7 @@ func loadAll(base *config.Config) (*managed.Manager, error) {
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	ollamaEndpoint := fs.String("ollama-endpoint", "", "opt-in local Ollama management endpoint")
 	requiredListen := fs.String("require-listen", "", "reject config unless its listen address exactly matches (desktop lifecycle)")
 	parentStdin := fs.Bool("parent-stdin", false, "stop when owning desktop process closes stdin")
 	base, err := loadCfg(fs, args)
@@ -145,6 +147,29 @@ func serve(args []string) error {
 		return err
 	}
 	cfg := mgr.Effective()
+	endpoint := *ollamaEndpoint
+	if endpoint == "" {
+		endpoint = os.Getenv("ARCHWAY_OLLAMA_ENDPOINT")
+	}
+	var runtimeService *localruntime.Service
+	if endpoint != "" {
+		host, _, _ := net.SplitHostPort(cfg.Listen)
+		if ip := net.ParseIP(host); ip == nil || !ip.IsLoopback() {
+			return errors.New("runtime management requires a numeric loopback gateway listener")
+		}
+		if len(os.Getenv("ARCHWAY_ADMIN_TOKEN")) < 16 {
+			return errors.New("runtime management requires an admin token")
+		}
+		if cfg.NetworkPolicy == "cloud_only" {
+			return errors.New("runtime management unavailable in cloud-only mode")
+		}
+		client, err := localruntime.New(endpoint)
+		if err != nil {
+			return err
+		}
+		runtimeService = localruntime.NewService(client, (cfg.NetworkPolicy == "" || cfg.NetworkPolicy == "legacy" || cfg.NetworkPolicy == "hybrid") && os.Getenv("ARCHWAY_RUNTIME_ALLOW_PULL") == "1")
+		defer runtimeService.Close()
+	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if !mgr.KeyStorage() {
 		log.Info("UI key storage off: set ARCHWAY_MASTER_KEY (run: archway keygen) to add provider keys from the admin UI")
@@ -226,7 +251,7 @@ func serve(args []string) error {
 	} else if len(tok) < 16 {
 		return errors.New("ARCHWAY_ADMIN_TOKEN must be at least 16 characters")
 	} else {
-		ad := &admin.Server{Token: tok, Router: rt, Keys: ks, Store: st, Listen: cfg.Listen, Manager: mgr, Budget: guard, Bodies: bs}
+		ad := &admin.Server{Token: tok, Router: rt, Keys: ks, Store: st, Listen: cfg.Listen, Manager: mgr, Budget: guard, Bodies: bs, Runtime: runtimeService}
 		root.Handle("/admin/", ad.Handler())
 		log.Info("admin UI enabled", "url", "http://"+cfg.Listen+"/admin/")
 	}

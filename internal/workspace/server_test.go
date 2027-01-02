@@ -193,3 +193,27 @@ func TestIncrementalStreamingAndCancellation(t *testing.T) {
 		t.Fatal("client cancellation did not reach gateway")
 	}
 }
+
+func TestRuntimeBridge(t *testing.T) {
+	var hits atomic.Int32
+	h, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/admin/api/runtime/operation" || r.Header.Get("Authorization") != "Bearer admin-test" || r.URL.RawQuery != "" {
+			t.Errorf("unexpected upstream %s %s", r.URL, r.Header.Get("Authorization"))
+		}
+		io.WriteString(w, `{"id":1,"state":"running","action":"pull","model":"test","hidden":"secret"}`)
+	})
+	headers := map[string]string{"X-Archway-Workspace": "1", "X-Archway-Admin": "Bearer admin-test", "Content-Type": "application/json"}
+	if w := call(h, "GET", "/api/runtime/operation?endpoint=bad", "", headers); w.Code != 200 || strings.Contains(w.Body.String(), "secret") || !strings.Contains(w.Body.String(), "running") {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := call(h, "POST", "/api/runtime/start", `{"action":"load","model":"test","endpoint":"http://evil.example"}`, headers); w.Code != 400 {
+		t.Fatal(w.Code, w.Body)
+	}
+	if w := call(h, "GET", "/api/runtime/status", "", map[string]string{"X-Archway-Workspace": "1", "Authorization": "Bearer client"}); w.Code != 401 {
+		t.Fatal(w.Code)
+	}
+	if hits.Load() != 1 {
+		t.Fatal(hits.Load())
+	}
+}

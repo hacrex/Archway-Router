@@ -12,12 +12,14 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/example/archway/internal/hardware"
 	"github.com/example/archway/internal/localruntime"
 )
 
-const runtimeUsage = `archway runtime <status|list|running|pull|load|unload|delete> [flags]
+const runtimeUsage = `archway runtime <status|hardware|fit|list|running|pull|load|unload|delete> [flags]
   -endpoint URL  numeric HTTP loopback origin (default http://127.0.0.1:11434)
   -model NAME    required for pull, load, unload and delete
+  -size-bytes N  stored model bytes (required for fit)
   -confirm       required for pull (network/disk use) and delete (destructive)
   -timeout D     operation timeout (default 15s; pull 30m, load 5m)
 Output is JSON; pull progress is newline-delimited JSON.
@@ -37,7 +39,7 @@ func runRuntime(ctx context.Context, args []string, out, errOut io.Writer) error
 	}
 	action := args[0]
 	switch action {
-	case "status", "list", "running", "pull", "load", "unload", "delete":
+	case "status", "hardware", "fit", "list", "running", "pull", "load", "unload", "delete":
 	default:
 		return errors.New("unknown runtime action")
 	}
@@ -45,6 +47,7 @@ func runRuntime(ctx context.Context, args []string, out, errOut io.Writer) error
 	fs.SetOutput(errOut)
 	endpoint := fs.String("endpoint", localruntime.DefaultEndpoint, "Ollama loopback endpoint")
 	name := fs.String("model", "", "model identifier")
+	size := fs.Int64("size-bytes", 0, "stored model size for fit estimate")
 	confirm := fs.Bool("confirm", false, "confirm download or deletion")
 	timeout := 15 * time.Second
 	if action == "pull" {
@@ -71,6 +74,21 @@ func runRuntime(ctx context.Context, args []string, out, errOut io.Writer) error
 	}
 	if (action == "pull" || action == "delete") && !*confirm {
 		return errors.New("explicit -confirm required")
+	}
+	if action != "fit" && *size != 0 {
+		return errors.New("-size-bytes is only for fit")
+	}
+	if action == "fit" && (*size <= 0 || *size > 1<<60) {
+		return errors.New("fit requires a positive -size-bytes")
+	}
+	if action == "hardware" || action == "fit" {
+		ctx, cancel := context.WithTimeout(ctx, *duration)
+		defer cancel()
+		h := hardware.Probe(ctx)
+		if action == "hardware" {
+			return json.NewEncoder(out).Encode(h)
+		}
+		return json.NewEncoder(out).Encode(hardware.Estimate(h, *size))
 	}
 	client, err := localruntime.New(*endpoint)
 	if err != nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/example/archway/internal/config"
 	"github.com/example/archway/internal/discover"
 	"github.com/example/archway/internal/egress"
+	"github.com/example/archway/internal/localruntime"
 	"github.com/example/archway/internal/managed"
 	"github.com/example/archway/internal/router"
 	"github.com/example/archway/internal/store"
@@ -41,7 +42,8 @@ type Server struct {
 	// Manager applies provider and combo edits. Nil disables editing.
 	Manager *managed.Manager
 	// Budget is shown on the overview. Nil or without caps hides it.
-	Budget *budget.Guard
+	Budget  *budget.Guard
+	Runtime *localruntime.Service
 }
 
 const csp = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
@@ -80,6 +82,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /admin/api/budget", s.guard(s.putBudget))
 	mux.HandleFunc("GET /admin/api/freetiers", s.guard(s.freeTiers))
 	mux.HandleFunc("GET /admin/api/bodies/{id}", s.guard(s.getBody))
+	mux.HandleFunc("GET /admin/api/runtime/status", s.guard(s.runtimeAPI))
+	mux.HandleFunc("GET /admin/api/runtime/operation", s.guard(s.runtimeAPI))
+	mux.HandleFunc("POST /admin/api/runtime/start", s.guard(s.runtimeAPI))
+	mux.HandleFunc("POST /admin/api/runtime/cancel", s.guard(s.runtimeAPI))
 	return mux
 }
 

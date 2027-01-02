@@ -62,7 +62,7 @@ func New(endpoint string) (*Client, error) {
 	if ip == nil || !ip.IsLoopback() || err != nil || port < 1 || port > 65535 {
 		return nil, errors.New("runtime endpoint requires a numeric loopback IP and explicit port")
 	}
-	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, DisableKeepAlives: true}
+	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 3 * time.Second}).DialContext, DisableKeepAlives: true, MaxConnsPerHost: 8}
 	return &Client{endpoint: "http://" + net.JoinHostPort(ip.String(), strconv.Itoa(port)), http: &http.Client{
 		Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}, nil

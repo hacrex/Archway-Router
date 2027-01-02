@@ -136,6 +136,14 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		path, method = "/v1/models", http.MethodGet
 	case "/api/capabilities":
 		path, method = "/v1/archway/capabilities", http.MethodGet
+	case "/api/runtime/status":
+		path, method, admin = "/admin/api/runtime/status", http.MethodGet, true
+	case "/api/runtime/operation":
+		path, method, admin = "/admin/api/runtime/operation", http.MethodGet, true
+	case "/api/runtime/start":
+		path, method, admin = "/admin/api/runtime/start", http.MethodPost, true
+	case "/api/runtime/cancel":
+		path, method, admin = "/admin/api/runtime/cancel", http.MethodPost, true
 	case "/api/provider-config":
 		path, method, admin = "/admin/api/config", http.MethodGet, true
 	case "/api/provider-save":

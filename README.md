@@ -397,4 +397,7 @@ Use `archway runtime help` to discover local runtime diagnostics, installed and
 running model inventories, and explicitly confirmed model downloads/deletion.
 This operator CLI requires an already running Ollama daemon; it does not
 install one, change the workspace UI, or guarantee offline execution.
+Use `archway runtime hardware` and `archway runtime fit -size-bytes 4294967296`
+for best-effort host capacity and model-fit estimates. The authenticated
+workspace runtime API is opt-in via `archway serve -ollama-endpoint URL`.
 See [M2 runtime management](docs/MILESTONE_2.md) for usage and limitations.
