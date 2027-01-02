@@ -437,3 +437,10 @@ The encrypted `archway agent workspace help` preview adds custom profiles,
 operator-authored memory, reusable multi-stage workflows and durable
 stage-boundary resume with explicit reconciliation of interrupted jobs.
 See [M4 workspace examples](docs/MILESTONE_4.md).
+
+## Unified intelligence (M5 preview)
+
+`archway intelligence help` adds metadata-only task-aware route planning
+and protected chat, lexical document Q&A and interactive MCP agent dispatch.
+Explicit candidate routes and cloud consent are required; no automatic
+cross-route retry. See [M5 routing architecture](docs/MILESTONE_5.md).
