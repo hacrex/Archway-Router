@@ -427,3 +427,8 @@ a reviewed server registry, executable SHA-256 pins, explicit plan approval,
 tool allowlists, bounded one-shot process execution and metadata-only audit.
 Not an OS sandbox; only trusted servers are supported. See
 [M4 MCP tool intelligence](docs/MILESTONE_4.md).
+
+The M4 `archway agent help` preview adds bounded operator-mediated
+multi-turn native tool calling and explicit JSON decision mode over
+protected gateway routes, with separate approval of tool calls and result
+disclosure. See [M4 architecture and limitations](docs/MILESTONE_4.md).

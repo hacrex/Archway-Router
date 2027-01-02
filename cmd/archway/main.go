@@ -32,6 +32,7 @@ import (
 
 const usage = `archway <command> [flags]
 
+  agent                     bounded interactive agent loop (agent help)
   mcp                       operator-approved local MCP tools (mcp help)
   knowledge                 local encrypted document workspace (knowledge help)
   runtime                   manage an existing local Ollama runtime (runtime help)
@@ -66,6 +67,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "agent":
+		err = agentCmd(os.Args[2:])
 	case "mcp":
 		err = mcpCmd(os.Args[2:])
 	case "knowledge":

@@ -109,3 +109,104 @@ desktop controls, model-neutral tool orchestration, agent loops and policy.
 No autonomous agent or automatic model tool execution in B01/B02.
 
 Protocol reference: https://modelcontextprotocol.io/specification/2025-03-26
+
+## B03/B04 — Universal tool calling and bounded agent orchestration
+
+The new opt-in `archway agent run` CLI composes the protected existing
+chat gateway with the B01/B02 operator-reviewed MCP registry. It is a
+single-session, interactive agent preview, not a daemon or background
+autonomous worker, and does not change desktop UI, branding or ordinary
+gateway API contracts.
+
+### Model modes
+
+- `native` (default): uses non-streaming OpenAI-compatible chat tool
+  definitions, exactly one complete function call per turn, and correlates
+  a subsequent tool message by call ID. All authorized route targets must
+  advertise effective tool support; legacy function_call, parallel calls,
+  incomplete responses and repeated call IDs fail closed.
+- `json`: explicitly choose this mode for chat models without native tool
+  calling. The assistant must return a single strict JSON decision
+  (call with object arguments, or final answer); the host validates it and
+  wraps reviewed tool results as untrusted data. No automatic fallback.
+- Catalogs are constructed from enabled server allowlists (maximum 24
+  entries, generated aliases tool_1 etc.); executable paths, hashes,
+  launch arguments and credentials are not sent to the model. Generic
+  object schemas and server/tool names are used, not dynamically imported
+  descriptions or full JSON Schema validation. Discover and review tools
+  independently with B01/B02 before registering them. The live MCP session
+  must advertise the exact allowlisted name before invocation.
+- Gateway preflight checks authorized route capabilities on each turn.
+  Request-time protected and local-only headers reuse the M3 policy guard
+  and suppress gateway body logging. Context byte ceilings conservatively
+  check advertised token limits, not exact tokenization. Cloud use is
+  explicitly opt-in; no automatic local-to-cloud fallback.
+
+### Run a task
+
+Create a local UTF-8 task file (max 8 KiB), review the registry and configure
+a scoped gateway client key in ARCHWAY_AGENT_GATEWAY_KEY. An actual local
+numeric loopback gateway with protected local-only policy is required by
+default. Use a private, existing absolute audit directory.
+
+```sh
+archway agent run -registry ./mcp.json -task-file ./task.txt \
+  -gateway http://127.0.0.1:8787 -chat-model ROUTE \
+  -audit /absolute/private/audit -mode native \
+  -max-turns 5 -max-calls 3 -answer-tokens 512
+```
+
+Use `-mode json` for explicit JSON-mode orchestration. For a cloud-capable
+route, provide `-allow-cloud-generation` to send task/model context and
+`-allow-cloud-tool-output` to permit approved tool result disclosure.
+Without the second flag, a cloud-enabled run stops before executing a
+proposed tool. Cloud calls may cost money; existing gateway strict budgets
+and routing policy remain authoritative.
+
+The CLI requires character-device stdin and a new random typed challenge
+for each proposed tool execution and for each exact result before it is
+shared with any model (even local). Review the complete normalized object,
+server/tool and registry first, and then the output separately. Enter
+anything else to stop. The challenge is not a cryptographic proof of a
+human's presence or authentication; trusted interactive host only.
+There is no API, unattended yes flag, agent access to stdin, or persistent
+permission grant. Tool output is untrusted and may contain sensitive data
+or prompt injection. Approval of a call does not approve its result.
+The direct MCP subprocess may still access its own network/files; existing
+B01/B02 sandbox limitations remain. Do not register untrusted binaries.
+
+### Budgets and history
+
+- Maximum 1–12 model turns, 0–8 tool attempts, 64–2048 requested completion
+  tokens per turn, 1–32 KiB per request and up to 256 KiB cumulative
+  serialized request bytes. Arguments and result payloads max 8 KiB each.
+  Model-response bodies bounded at 128 KiB; answer content at 16 KiB.
+- Total timeout 1 second–10 minutes; no new tool on the final turn or after
+  the tool-attempt limit. One tool per turn; no automatic retry of tools
+  or model requests by the agent. Underlying gateway routing may make
+  multiple upstream attempts; these bounds are host logical requests,
+  not actual billed token or dollar guarantees.
+- A fresh private JSONL history records timestamps, states, turn, registered
+  server/tool and associated MCP audit ID. Intent is synced before model
+  requests and approvals before tool launch. No task, model response,
+  arguments, result, digest or key is written to history. This is metadata
+  only, not encrypted conversation memory or tamper-proof audit.
+- Run returns a state such as completed, denied, result_not_shared,
+  tool_or_turn_budget, byte_budget, cloud_tool_output_not_consented or
+  failed. A budget stop is not a completed task. Failed/time-limited calls
+  may have had side effects; never retry automatically. A crash can leave
+  partial history. The model answer is untrusted, not evidence of success.
+
+Validation: native and JSON mock model loops exercise approval and
+disclosure separation, unknown tools, duplicate/multiple call rejection,
+cloud restrictions, last-turn/call limits, invalid outputs and audit
+privacy; a loopback HTTP simulation integrates with a real test MCP
+subprocess. Gateway preflight tests cover legacy policy, cloud denial,
+capability denial, context limits, redirects and legacy function calls.
+No live cloud inference or third-party servers were used.
+
+Still required: real-model/adapter interoperability and quality testing,
+full schema mapping, adversarial evaluations, OS sandbox/network controls,
+persistent resumable state, richer explicit policy/approval UX, parallel
+tool execution and visible desktop integration. B03/B04 deliberately
+remain conservative and human-mediated rather than autonomous.
