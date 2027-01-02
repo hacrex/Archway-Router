@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-//go:embed web/index.html web/app.js web/style.css web/icon.svg web/stream.mjs
+//go:embed web/index.html web/app.js web/style.css web/icon.svg web/stream.mjs web/history.mjs web/models.mjs
 var assets embed.FS
 
 const maxRequest = 2 << 20
@@ -28,6 +28,8 @@ type bridge struct {
 	gateway      *url.URL
 	host, origin string
 	client       *http.Client
+	history      *historyStore
+	historyToken string
 }
 
 func loopbackHost(host string) bool {
@@ -42,8 +44,10 @@ func loopbackHost(host string) bool {
 
 // New requires explicit numeric loopback endpoints. Host pinning blocks
 // DNS-rebinding requests; the custom header and Origin check block cross-site
-// browser API calls. The workspace does not store keys or transcripts.
-func New(gateway, host string) (http.Handler, error) {
+// browser API calls. The workspace does not store keys or plaintext transcripts.
+func New(gateway, host string) (http.Handler, error) { return NewWithHistory(gateway, host, "", "") }
+
+func NewWithHistory(gateway, host, historyPath, historyToken string) (http.Handler, error) {
 	u, err := url.Parse(gateway)
 	if err != nil || u.Scheme != "http" || !loopbackHost(u.Host) || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/" && u.Path != "/v1" && u.Path != "/v1/") {
 		return nil, errors.New("gateway must be an HTTP numeric loopback URL with explicit port")
@@ -61,6 +65,14 @@ func New(gateway, host string) (http.Handler, error) {
 		MaxConnsPerHost:       16,
 	}
 	b := &bridge{gateway: u, host: host, origin: "http://" + host, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	if historyPath != "" && len(historyToken) < 32 {
+		return nil, errors.New("history access token required")
+	}
+	b.historyToken = historyToken
+	b.history, err = newHistory(historyPath)
+	if err != nil {
+		return nil, err
+	}
 	return b, nil
 }
 
@@ -81,6 +93,10 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fail(w, 403, "workspace origin required")
 			return
 		}
+		if r.URL.Path == "/api/history" {
+			b.historyAPI(w, r)
+			return
+		}
 		b.api(w, r)
 		return
 	}
@@ -88,7 +104,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 405, "method not allowed")
 		return
 	}
-	files := map[string]string{"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/icon.svg": "icon.svg", "/stream.mjs": "stream.mjs"}
+	files := map[string]string{"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/icon.svg": "icon.svg", "/stream.mjs": "stream.mjs", "/history.mjs": "history.mjs", "/models.mjs": "models.mjs"}
 	name, ok := files[r.URL.Path]
 	if !ok {
 		http.NotFound(w, r)
@@ -99,7 +115,7 @@ func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, 500, "workspace resource unavailable")
 		return
 	}
-	contentType := map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "icon.svg": "image/svg+xml", "stream.mjs": "text/javascript; charset=utf-8"}[name]
+	contentType := map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "icon.svg": "image/svg+xml", "stream.mjs": "text/javascript; charset=utf-8", "history.mjs": "text/javascript; charset=utf-8", "models.mjs": "text/javascript; charset=utf-8"}[name]
 	h.Set("Content-Type", contentType)
 	w.Write(body)
 }
@@ -112,6 +128,7 @@ func fail(w http.ResponseWriter, status int, message string) {
 
 func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 	var path, method string
+	admin := false
 	switch r.URL.Path {
 	case "/api/health":
 		path, method = "/healthz", http.MethodGet
@@ -119,6 +136,19 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		path, method = "/v1/models", http.MethodGet
 	case "/api/capabilities":
 		path, method = "/v1/archway/capabilities", http.MethodGet
+	case "/api/provider-config":
+		path, method, admin = "/admin/api/config", http.MethodGet, true
+	case "/api/provider-save":
+		path, method, admin = "/admin/api/providers", http.MethodPost, true
+	case "/api/provider-models":
+		path, method, admin = "/admin/api/models", http.MethodGet, true
+	case "/api/route-save":
+		name := r.URL.Query().Get("name")
+		if !validName(name) {
+			fail(w, 400, "invalid route name")
+			return
+		}
+		path, method, admin = "/admin/api/combos/"+name, http.MethodPost, true
 	case "/api/chat":
 		path, method = "/v1/chat/completions", http.MethodPost
 	default:
@@ -129,7 +159,15 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		fail(w, 405, "method not allowed")
 		return
 	}
-	if r.URL.Path != "/api/health" && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+	authHeader := r.Header.Get("Authorization")
+	if admin {
+		authHeader = r.Header.Get("X-Archway-Admin")
+		if !strings.HasPrefix(authHeader, "Bearer ") {
+			fail(w, 401, "gateway admin token required")
+			return
+		}
+	}
+	if r.URL.Path != "/api/health" && !strings.HasPrefix(authHeader, "Bearer ") {
 		fail(w, 401, "gateway client key required")
 		return
 	}
@@ -143,8 +181,22 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		}
 		target.RawQuery = url.Values{"model": {model}}.Encode()
 	}
+	if r.URL.Path == "/api/provider-models" {
+		name := r.URL.Query().Get("provider")
+		if name == "" || len(name) > 1024 {
+			fail(w, 400, "invalid provider name")
+			return
+		}
+		target.RawQuery = url.Values{"provider": {name}}.Encode()
+	}
 	var input io.Reader
-	if method == http.MethodPost {
+	if admin && (method == http.MethodPost || method == http.MethodPut) {
+		raw, err := adminBody(w, r)
+		if err != nil {
+			return
+		}
+		input = bytes.NewReader(raw)
+	} else if method == http.MethodPost {
 		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if kind != "application/json" {
 			fail(w, 415, "JSON required")
@@ -161,7 +213,8 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 				Role    string `json:"role"`
 				Content string `json:"content"`
 			} `json:"messages"`
-			Stream bool `json:"stream"`
+			Stream    bool `json:"stream"`
+			MaxTokens *int `json:"max_tokens,omitempty"`
 		}
 		if len(raw) == 0 || json.Unmarshal(raw, &req) != nil || req.Model == "" || len(req.Messages) == 0 || !req.Stream {
 			fail(w, 400, "model, messages and stream=true are required")
@@ -177,8 +230,16 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if req.MaxTokens != nil && (*req.MaxTokens < 1 || *req.MaxTokens > 131072) {
+			fail(w, 400, "invalid max_tokens")
+			return
+		}
 		// Re-encode only supported fields; do not allow arbitrary gateway options.
-		inputBytes, err := json.Marshal(map[string]any{"model": req.Model, "messages": req.Messages, "stream": true})
+		payload := map[string]any{"model": req.Model, "messages": req.Messages, "stream": true}
+		if req.MaxTokens != nil {
+			payload["max_tokens"] = *req.MaxTokens
+		}
+		inputBytes, err := json.Marshal(payload)
 		if err != nil {
 			fail(w, 400, "invalid chat request")
 			return
@@ -193,11 +254,12 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path != "/api/health" {
-		up.Header.Set("Authorization", r.Header.Get("Authorization"))
+		up.Header.Set("Authorization", authHeader)
 	}
-	if method == http.MethodPost {
+	if method == http.MethodPost || method == http.MethodPut {
 		up.Header.Set("Content-Type", "application/json")
 	}
+
 	resp, err := b.client.Do(up)
 	if err != nil {
 		fail(w, 502, "local gateway unavailable")
@@ -206,6 +268,10 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 		fail(w, 502, "gateway redirect refused")
+		return
+	}
+	if admin && resp.StatusCode/100 != 2 {
+		fail(w, resp.StatusCode, "gateway rejected management request; check admin configuration and policy")
 		return
 	}
 	for _, key := range []string{"Content-Type", "X-Archway-Target", "X-Archway-Budget-Warning"} {
@@ -219,6 +285,14 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		if err != nil || len(raw) > 4<<20 {
 			fail(w, 502, "gateway response unavailable or too large")
 			return
+		}
+		if admin {
+			raw, err = managementResponse(r.URL.Path, raw)
+			if err != nil {
+				fail(w, 502, "invalid management response")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
 		}
 		w.WriteHeader(resp.StatusCode)
 		w.Write(raw)

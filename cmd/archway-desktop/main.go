@@ -3,6 +3,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,14 +20,15 @@ import (
 func main() {
 	gateway := flag.String("gateway", "http://127.0.0.1:8787", "existing loopback Archway gateway")
 	port := flag.Int("port", 0, "loopback workspace port (0 chooses a free port)")
+	history := flag.String("history-file", "", "opt-in encrypted history file (use a private directory)")
 	flag.Parse()
-	if err := run(*gateway, *port); err != nil {
+	if err := run(*gateway, *port, *history); err != nil {
 		fmt.Fprintln(os.Stderr, "archway-desktop:", err)
 		os.Exit(1)
 	}
 }
 
-func run(gateway string, port int) error {
+func run(gateway string, port int, history string) error {
 	if port < 0 || port > 65535 {
 		return errors.New("invalid workspace port")
 	}
@@ -34,7 +37,15 @@ func run(gateway string, port int) error {
 		return err
 	}
 	defer listener.Close()
-	handler, err := workspace.New(gateway, listener.Addr().String())
+	token := ""
+	if history != "" {
+		var secret [32]byte
+		if _, err := rand.Read(secret[:]); err != nil {
+			return err
+		}
+		token = hex.EncodeToString(secret[:])
+	}
+	handler, err := workspace.NewWithHistory(gateway, listener.Addr().String(), history, token)
 	if err != nil {
 		return err
 	}
@@ -48,7 +59,11 @@ func run(gateway string, port int) error {
 		defer cancel()
 		server.Shutdown(shutdown)
 	}()
-	fmt.Printf("Archway AI workspace: http://%s\n", listener.Addr())
+	suffix := ""
+	if token != "" {
+		suffix = "#history=" + token
+	}
+	fmt.Printf("Archway AI workspace: http://%s%s\n", listener.Addr(), suffix)
 	fmt.Println("Open the address in your browser. Keep the existing Archway gateway running.")
 	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err

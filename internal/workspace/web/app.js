@@ -1,8 +1,13 @@
 import { readChatStream } from "/stream.mjs";
+import { historyKey,newSalt,sealHistory,openHistory,snapshot } from "/history.mjs";
+import { routeSummary } from "/models.mjs";
 
 const $ = id => document.getElementById(id);
 const state = { key: "", models: [], conversations: [], current: null, pending: null, connectAttempt: 0 };
-let seq = 0;
+let historyVault=null, historyQueue=Promise.resolve(), historyBusy=false;
+const historyToken=new URLSearchParams(location.hash.slice(1)).get("history")||"";
+let adminToken="", adminConfig=null, adminEpoch=0, adminBusy=false;
+let profileEpoch=0;
 const current = () => state.conversations.find(c => c.id === state.current);
 const text = (node, value) => { node.textContent = value; };
 function element(tag, cls, value) {
@@ -16,7 +21,9 @@ function notice(message = "", error = false) {
   $("notice").classList.toggle("error", error);
 }
 function updateControls() {
-  const busy = !!state.pending;
+  const busy = !!state.pending || historyBusy;
+  $("chat-actions").disabled=busy||!current()?.messages.length;
+  $("history-settings").disabled=busy;
   $("send").disabled = busy || !state.key || !$("model-picker").value || !$("prompt").value.trim();
   $("stop").hidden = !busy;
   $("new-chat").disabled = busy;
@@ -30,7 +37,7 @@ function showConnection(connected) {
   text($("connection-desc"), connected ? `${state.models.length} available routes` : "Connect your gateway");
 }
 function renderModels(preferred = "") {
-  const modelPicker = $("model-picker"), old = preferred || modelPicker.value;
+  const modelPicker = $("model-picker"), old = preferred || modelPicker.value || current()?.model || "";
   modelPicker.replaceChildren();
   if (!state.models.length) {
     const option = element("option", "", state.key ? "No models available" : "Connect to load models");
@@ -40,13 +47,14 @@ function renderModels(preferred = "") {
       const option = element("option", "", name); option.value = name; modelPicker.append(option);
     }
     if (state.models.includes(old)) modelPicker.value = old;
+    else if (old) { const removed=element("option","","Route unavailable — choose another");removed.value="";removed.disabled=true;modelPicker.prepend(removed);modelPicker.value=""; }
   }
   const list = $("model-list"); list.replaceChildren();
   if (!state.models.length) list.append(element("div", "model-empty", "Connect to your gateway to list available routes."));
-  for (const name of state.models) {
+  for (const name of state.models.filter(n=>n.toLowerCase().includes($("model-search").value.toLowerCase()))) {
     const button = element("button", "", name);
     button.type = "button"; button.disabled = !!state.pending;
-    button.addEventListener("click", () => { if (state.pending) return; modelPicker.value = name; $("models").close(); updateControls(); });
+    button.addEventListener("click", () => { if (state.pending) return; modelPicker.value = name; if(current())current().model=name; saveHistory(); showProfile(name); updateControls(); });
     list.append(button);
   }
   updateControls();
@@ -84,7 +92,7 @@ async function connect(event) {
     if (attempt !== state.connectAttempt) return;
     if (state.pending) state.pending.controller.abort();
     state.key = key; state.models = models;
-    $("client-key").value = ""; renderModels(); showConnection(true); notice();
+    $("client-key").value = ""; renderModels(current()?.model); showConnection(true); notice();
     $("settings").close(); $("prompt").focus();
   } catch (err) {
     if (attempt === state.connectAttempt) text($("connect-error"), err.name === "TimeoutError" ? "Connection timed out." : err.message);
@@ -103,10 +111,10 @@ function openSettings() {
 }
 function closeSidebar() { document.querySelector(".shell").classList.remove("sidebar-open"); $("menu-toggle").setAttribute("aria-expanded", "false"); }
 function newConversation() {
-  if (state.pending) return;
+  if (state.pending || historyBusy) return;
   let chat = current();
   if (!chat || chat.messages.length) {
-    chat = { id: ++seq, title: "New conversation", messages: [] };
+    chat = { id: crypto.randomUUID(), title: "New conversation", model:$("model-picker").value, messages: [] };
     state.conversations.unshift(chat);
     state.current = chat.id;
   }
@@ -114,13 +122,14 @@ function newConversation() {
 }
 function renderHistory() {
   const history = $("history"); history.replaceChildren();
-  const visible = state.conversations.filter(c => c.messages.length);
+  const q=$("history-search").value.toLowerCase();
+  const visible = state.conversations.filter(c => c.messages.length && (!q||c.title.toLowerCase().includes(q)||c.messages.some(m=>m.text.toLowerCase().includes(q))));
   text($("history-count"), visible.length);
-  if (!visible.length) history.append(element("div", "history-empty", "Your conversations will appear here during this session."));
+  if (!visible.length) history.append(element("div", "history-empty", "No matching conversations."));
   for (const chat of visible) {
     const button = element("button", chat.id === state.current ? "selected" : "", chat.title);
     button.type = "button"; button.title = chat.title; button.disabled = !!state.pending;
-    button.addEventListener("click", () => { if (state.pending) return; state.current = chat.id; render(); closeSidebar(); });
+    button.addEventListener("click", () => { if (state.pending || historyBusy) return; state.current = chat.id; if(chat.model)renderModels(chat.model); render(); closeSidebar(); });
     history.append(button);
   }
 }
@@ -157,18 +166,21 @@ function render() {
 }
 async function send(event) {
   event?.preventDefault();
-  if (state.pending) return;
+  if (state.pending || historyBusy) return;
   if (!state.key) { openSettings(); return; }
   const prompt = $("prompt").value.trim(), model = $("model-picker").value;
   if (!prompt || !model) return;
   if (!current()) newConversation();
   const chat = current();
-  if (chat.messages.length >= 120) { notice("Start a new conversation to keep the context within the workspace limit.", true); return; }
+  if (chat.messages.length > 118) { notice("Start a new conversation to keep the context within the workspace limit.", true); return; }
   const user = { role: "user", text: prompt };
   chat.messages.push(user);
   if (chat.messages.length === 1) chat.title = prompt.replace(/\s+/g, " ").slice(0, 72);
   const context = chat.messages.filter(m => !m.failed && m.text).map(m => ({ role: m.role, content: m.text }));
-  const payload = JSON.stringify({ model, messages: context, stream: true });
+  const limit=$("max-tokens").valueAsNumber;
+  if($("max-tokens").value && (!Number.isInteger(limit)||limit<1||limit>131072)){chat.messages.pop();notice("Maximum response tokens must be 1–131072.",true);return;}
+  const payload = JSON.stringify({ model, messages: context, stream: true,...(Number.isInteger(limit)?{max_tokens:limit}:{}) });
+  chat.model=model;
   if (new TextEncoder().encode(payload).length > (2 << 20)) {
     chat.messages.pop(); if (!chat.messages.length) chat.title = "New conversation";
     render(); notice("Conversation is too large. Start a new chat.", true); return;
@@ -178,6 +190,7 @@ async function send(event) {
   const controller = new AbortController();
   state.pending = { controller, chat: chat.id };
   $("prompt").value = ""; text($("route-label"), "Gateway routing"); notice(); render();
+  saveHistory();
   const row = $("messages").lastElementChild;
   const body = row.querySelector(".message-body"), status = row.querySelector(".message-status");
   try {
@@ -195,7 +208,7 @@ async function send(event) {
     msg.status = controller.signal.aborted ? "Stopped" : (err instanceof SyntaxError ? "Invalid streaming response." : err.message);
     notice(msg.status, !controller.signal.aborted);
   } finally {
-    state.pending = null; render(); $("prompt").focus();
+    state.pending = null; saveHistory(); render(); $("prompt").focus();
   }
 }
 $("new-chat").addEventListener("click", newConversation);
@@ -206,7 +219,7 @@ $("connect-form").addEventListener("submit", connect);
 $("disconnect").addEventListener("click", disconnect);
 $("close-settings").addEventListener("click", () => $("settings").close());
 $("settings").addEventListener("close", () => { $("client-key").value = ""; state.connectAttempt++; $("connect-submit").disabled = false; });
-$("models-nav").addEventListener("click", () => { renderModels(); $("models").showModal(); });
+$("models-nav").addEventListener("click", () => { renderModels(); $("models").showModal(); showProfile($("model-picker").value); });
 $("close-models").addEventListener("click", () => $("models").close());
 $("refresh-models").addEventListener("click", async () => {
   if (!state.key) { $("models").close(); openSettings(); return; }
@@ -229,10 +242,141 @@ $("menu-toggle").addEventListener("click", () => {
 $("composer").addEventListener("submit", send);
 $("prompt").addEventListener("input", updateControls);
 $("prompt").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("send").disabled) send(); } });
-$("model-picker").addEventListener("change", updateControls);
+$("model-picker").addEventListener("change", () => { text($("route-label"),"Gateway routing"); if(current())current().model=$("model-picker").value; saveHistory(); updateControls(); });
 $("stop").addEventListener("click", () => state.pending?.controller.abort());
 $("clear-prompt").addEventListener("click", () => { $("prompt").value = ""; updateControls(); $("prompt").focus(); });
 document.querySelectorAll("[data-prompt]").forEach(button => button.addEventListener("click", () => { $("prompt").value = button.dataset.prompt; updateControls(); $("prompt").focus(); if (!state.key) openSettings(); }));
 document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); newConversation(); } });
+wireHistory(); wireManagement();
 if (matchMedia("(prefers-color-scheme: dark)").matches) $("theme-toggle").click();
 newConversation();
+
+function storageStatus(message,error=false){
+  text($("history-status"),message);$("history-status").classList.toggle("error",error);
+  text($("privacy-note"),historyVault?"Encrypted history enabled. ":"Session only. ");
+}
+async function historyRequest(method="GET",body,revision){
+  const headers={"X-Archway-Workspace":"1","X-Archway-History":historyToken};
+  if(body){headers["Content-Type"]="application/json";headers["If-Match"]=revision;}
+  const res=await fetch("/api/history",{method,headers,body:body?JSON.stringify(body):undefined,cache:"no-store",credentials:"omit",signal:AbortSignal.timeout(20000)});
+  if(!res.ok)throw new Error(res.status===412?"History changed in another window; export unsaved chats, then lock and reopen.":res.status===404?"Start the workspace with --history-file to enable persistence.":res.status===403?"Open the full workspace URL printed at startup.":"Encrypted history unavailable (HTTP "+res.status+").");
+  return {envelope:await res.json(),revision:res.headers.get("ETag")};
+}
+function saveHistory(){
+  const vault=historyVault;if(!vault||vault.conflict)return historyQueue;
+  let chats;
+  try{chats=snapshot(state.conversations).conversations;}catch(err){storageStatus(err.message,true);return historyQueue;}
+  storageStatus("Saving encrypted history…");
+  historyQueue=historyQueue.then(async()=>{
+    if(historyVault!==vault||vault.conflict)return;
+    try{
+      const sealed=await sealHistory(vault.key,vault.salt,chats);
+      const saved=await historyRequest("PUT",sealed,vault.revision);
+      vault.revision=saved.revision;storageStatus("Encrypted history saved");
+    }catch(err){vault.conflict=true;storageStatus("Not saved: "+err.message,true);}
+  });
+  return historyQueue;
+}
+function exportChats(chats){
+  try{
+    const blob=new Blob([JSON.stringify(snapshot(chats),null,2)],{type:"application/json"});
+    const url=URL.createObjectURL(blob),a=document.createElement("a");
+    a.href=url;a.download="archway-conversations.json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  }catch(err){notice(err.message,true);}
+}
+function wireHistory(){
+  $("history-search").addEventListener("input",renderHistory);
+  $("history-settings").addEventListener("click",()=>{$("history-pass").value="";$("history-repeat").value="";text($("history-error"),"");$("history-unlock").disabled=!!historyVault;$("history-lock").disabled=!historyVault;$("history-dialog").showModal();});
+  $("history-form").addEventListener("submit",async e=>{
+    e.preventDefault();if(historyBusy||historyVault||state.pending)return;
+    historyBusy=true;updateControls();$("history-unlock").disabled=true;text($("history-error"),"");
+    const pass=$("history-pass").value,repeat=$("history-repeat").value;$("history-pass").value="";$("history-repeat").value="";
+    try{
+      const data=await historyRequest();if(!data.envelope&&repeat!==pass)throw new Error("Repeat the same passphrase to create history.");
+      const salt=data.envelope?.salt||newSalt(),key=await historyKey(pass,salt);
+      const chats=data.envelope?await openHistory(key,data.envelope):null;
+      if(chats&&state.conversations.some(c=>c.messages.length)&&!confirm("Replace current unsaved session chats with stored history? Export first if needed."))return;
+      if(chats){state.conversations=chats;state.current=chats[0]?.id||null;}
+      historyVault={key,salt,revision:data.revision,conflict:false};
+      if(!current()){state.conversations.unshift({id:crypto.randomUUID(),title:"New conversation",messages:[],model:""});state.current=state.conversations[0].id;}
+      if(current()?.model)renderModels(current().model);
+      if(!data.envelope)await saveHistory();else storageStatus("Encrypted history unlocked");
+      render();$("history-dialog").close();
+    }catch(err){text($("history-error"),err.message);}
+    finally{historyBusy=false;$("history-unlock").disabled=!!historyVault;updateControls();}
+  });
+  $("history-lock").addEventListener("click",async()=>{
+    if(historyBusy||state.pending||!historyVault)return;
+    if(!confirm("Lock history and clear conversations from this tab? Export first if there are unsaved changes."))return;
+    historyBusy=true;updateControls();await historyQueue;historyVault=null;state.conversations=[];state.current=null;$("prompt").value="";historyBusy=false;storageStatus("History locked");$("history-dialog").close();newConversation();
+  });
+  $("export-all").addEventListener("click",()=>{if(confirm("Export plaintext conversations? The downloaded file will not be encrypted."))exportChats(state.conversations);});
+  $("chat-actions").addEventListener("click",()=>{if(state.pending||!current())return;$("rename-chat").value=current().title;$("chat-dialog").showModal();});
+  $("rename-form").addEventListener("submit",e=>{e.preventDefault();const name=$("rename-chat").value.trim();if(!name||!current()||state.pending)return;current().title=name;render();saveHistory();$("chat-dialog").close();});
+  $("delete-chat").addEventListener("click",()=>{if(state.pending||!current()||!confirm("Delete this conversation from the workspace? Previously exported files will remain."))return;state.conversations=state.conversations.filter(c=>c.id!==state.current);state.current=state.conversations[0]?.id||null;$("chat-dialog").close();if(!current())newConversation();else {if(current().model)renderModels(current().model);render();}saveHistory();});
+  $("export-chat").addEventListener("click",()=>{if(current()&&confirm("Download this conversation as unencrypted JSON?"))exportChats([current()]);});
+  document.querySelectorAll("[data-close]").forEach(b=>b.addEventListener("click",()=>$(b.dataset.close).close()));
+  $("history-dialog").addEventListener("close",()=>{$("history-pass").value="";$("history-repeat").value="";});
+}
+async function showProfile(name){
+  const epoch=++profileEpoch,box=$("model-details");box.replaceChildren();
+  if(!name||!state.key)return;
+  text(box,"Loading route capabilities…");const key=state.key;
+  try{
+    const r=await api("/api/capabilities?model="+encodeURIComponent(name),{signal:AbortSignal.timeout(15000)},key);
+    if(!r.ok)throw new Error(messageForStatus(r.status));
+    const p=routeSummary(await r.json());
+    if(epoch!==profileEpoch||state.key!==key)return;
+    box.replaceChildren(element("strong","",name+" · "+p.execution),element("p","",p.targetCount+" eligible targets; classifications are declared, not proof of offline execution."),element("p","",p.features.map(f=>f.name+": "+f.status).join(" · ")),element("p","",p.maxOutput?"Declared minimum output limit: "+p.maxOutput:"Output limit unknown"),element("p","",p.requireKnown?"Gateway requires known capabilities.":"Unknown capabilities may be permitted by gateway policy."));
+  }catch(err){if(epoch===profileEpoch)text(box,"Capabilities unavailable: "+err.message);}
+}
+async function management(path,method="GET",body,token=adminToken){
+  const headers={"X-Archway-Workspace":"1","X-Archway-Admin":"Bearer "+token};
+  if(body)headers["Content-Type"]="application/json";
+  const res=await fetch(path,{method,headers,body:body?JSON.stringify(body):undefined,cache:"no-store",credentials:"omit",signal:AbortSignal.timeout(25000)});
+  if(!res.ok)throw new Error("Management request rejected (HTTP "+res.status+"). Check gateway admin token, configuration, policy and master key.");
+  return res.json();
+}
+function option(value,label=value){const o=element("option","",label);o.value=value;return o;}
+function fillProvider(){
+  const p=adminConfig?.providers?.find(p=>p.name===$("provider-select").value);
+  $("provider-name").value=p?.name||"";$("provider-name").readOnly=!!p;
+  $("provider-url").value=p?.base_url||"";$("provider-execution").value=p?.execution||"unknown";
+  $("provider-key").value="";$("provider-clear").checked=false;
+  const readOnly=p?.source==="file";
+  for(const id of ["provider-url","provider-execution","provider-clear","provider-save"])$(id).disabled=readOnly;
+  $("provider-key").disabled=readOnly||!adminConfig?.key_storage;
+  $("provider-save").textContent=readOnly?"Config-file provider (read only)":"Save provider";
+}
+function renderAdmin(){
+  const providers=Array.isArray(adminConfig?.providers)?adminConfig.providers:[];
+  $("provider-select").replaceChildren(option("","Add provider"),...providers.map(p=>option(p.name,p.name+" · "+(p.source||"unknown"))));
+  $("route-provider").replaceChildren(...providers.map(p=>option(p.name)));
+  $("catalog-options").replaceChildren();$("provider-editor").hidden=false;fillProvider();
+}
+async function adminAction(action){
+  if(adminBusy||!$("providers-dialog").open)return;adminBusy=true;const epoch=adminEpoch;
+  const dialog=$("providers-dialog");for(const b of dialog.querySelectorAll("button:not([data-close])"))b.disabled=true;
+  try{await action(epoch);}catch(err){if(epoch===adminEpoch)text($("admin-status"),err.message);}
+  finally{adminBusy=false;for(const b of dialog.querySelectorAll("button:not([data-close])"))b.disabled=false;if(adminConfig) {const p=adminConfig.providers?.find(p=>p.name===$("provider-select").value);$("provider-save").disabled=p?.source==="file";}}
+}
+function wireManagement(){
+  $("model-search").addEventListener("input",()=>renderModels());
+  $("providers-nav").addEventListener("click",()=>{$("models").close();$("providers-dialog").showModal();});
+  $("providers-dialog").addEventListener("close",()=>{adminEpoch++;adminToken="";adminConfig=null;$("admin-token").value="";$("provider-key").value="";$("provider-editor").hidden=true;text($("admin-status"),"");});
+  $("admin-form").addEventListener("submit",e=>{e.preventDefault();const token=$("admin-token").value.trim();$("admin-token").value="";adminAction(async epoch=>{const config=await management("/api/provider-config","GET",undefined,token);if(epoch!==adminEpoch)return;adminToken=token;adminConfig=config;renderAdmin();text($("admin-status"),config.key_storage?"Management unlocked. Gateway encrypted key storage enabled.":"Management unlocked. Set ARCHWAY_MASTER_KEY to enable BYOK.");});});
+  $("provider-select").addEventListener("change",fillProvider);
+  $("provider-form").addEventListener("submit",e=>{e.preventDefault();if(!adminConfig||!adminToken||adminBusy)return;
+    const p=adminConfig.providers?.find(p=>p.name===$("provider-select").value),name=$("provider-name").value,secret=$("provider-key").value.trim(),clear=$("provider-clear").checked;
+    if(p?.source==="file"||(!p&&adminConfig.providers?.some(x=>x.name===name))||(secret&&clear)) {text($("admin-status"),"Choose an editable provider and either replace or clear keys.");return;}
+    if(!confirm("Save provider "+name+" to the gateway? This changes shared routing configuration."))return;
+    const payload={name,base_url:$("provider-url").value,execution:$("provider-execution").value,keys:secret?[secret]:[],clear_keys:clear,rpm:p?.rpm||0,max_concurrent:p?.max_concurrent||0,daily_requests:p?.daily_requests||0,daily_tokens:p?.daily_tokens||0};
+    $("provider-key").value="";
+    adminAction(async epoch=>{await management("/api/provider-save","POST",payload);const cfg=await management("/api/provider-config");if(epoch!==adminEpoch)return;adminConfig=cfg;renderAdmin();text($("admin-status"),"Provider saved. Review route access before use.");});
+  });
+  $("route-provider").addEventListener("change",()=>{$("catalog-options").replaceChildren();$("route-model").value="";});
+  $("catalog-load").addEventListener("click",()=>{const name=$("route-provider").value;if(!name||!confirm("Fetch models from "+name+"? This may contact a cloud endpoint."))return;adminAction(async epoch=>{const result=await management("/api/provider-models?provider="+encodeURIComponent(name));if(epoch!==adminEpoch||$("route-provider").value!==name)return;const ids=(Array.isArray(result.models)?result.models:[]).filter(id=>typeof id==="string").slice(0,5000);$("catalog-options").replaceChildren(...ids.map(id=>option(id)));text($("admin-status"),ids.length+" models discovered. Choose or enter a model ID.");});});
+  $("route-form").addEventListener("submit",e=>{e.preventDefault();const name=$("route-name").value,provider=$("route-provider").value,model=$("route-model").value;if(!adminConfig||!provider||!model)return;if(!confirm("Create route "+name+" → "+provider+"/"+model+"?"))return;
+    adminAction(async epoch=>{const cfg=await management("/api/provider-config");if(epoch!==adminEpoch)return;if(cfg.combos?.some(c=>c.name===name))throw new Error("Route already exists. Use a new name.");await management("/api/route-save?name="+encodeURIComponent(name),"POST",{strategy:"priority",targets:[{provider,model}]});if(epoch!==adminEpoch)return;adminConfig=await management("/api/provider-config");if(epoch!==adminEpoch)return;text($("admin-status"),"Route created. Refresh models using your client key.");$("route-name").value="";});
+  });
+}

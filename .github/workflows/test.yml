@@ -37,9 +37,9 @@ jobs:
           suffix=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
           go build -buildvcs=false -o "archway-desktop-preview$suffix" ./cmd/archway-desktop
-      - name: Workspace JavaScript stream parser tests
+      - name: Workspace JavaScript tests
         if: runner.os == 'Linux'
-        run: node --test internal/workspace/web/stream.test.mjs
+        run: node --test internal/workspace/web/*.test.mjs
       - name: Offline API and CLI golden smoke
         shell: bash
         run: |

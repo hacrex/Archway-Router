@@ -325,14 +325,25 @@ func (m *Manager) DeleteProvider(name string) error {
 	return m.commit(d)
 }
 
-func (m *Manager) UpsertCombo(c config.Combo) error {
+// ErrComboExists is returned by the create-only admin operation.
+var ErrComboExists = errors.New("combo already exists")
+
+func (m *Manager) UpsertCombo(c config.Combo) error { return m.saveCombo(c, false) }
+func (m *Manager) CreateCombo(c config.Combo) error { return m.saveCombo(c, true) }
+func (m *Manager) saveCombo(c config.Combo, createOnly bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	c.Name = strings.TrimSpace(c.Name)
 	if !nameRe.MatchString(c.Name) {
 		return errors.New("combo name must be 1-40 characters: lowercase letters, digits, - or _")
 	}
+	if createOnly && c.Name == "auto" {
+		return ErrComboExists
+	}
 	if m.isFileCombo(c.Name) {
+		if createOnly {
+			return ErrComboExists
+		}
 		return fmt.Errorf("%q is defined in config.json; edit the file to change it", c.Name)
 	}
 	if c.Strategy == "" {
@@ -345,6 +356,9 @@ func (m *Manager) UpsertCombo(c config.Combo) error {
 	replaced := false
 	for i := range d.Combos {
 		if d.Combos[i].Name == c.Name {
+			if createOnly {
+				return ErrComboExists
+			}
 			d.Combos[i], replaced = c, true
 		}
 	}

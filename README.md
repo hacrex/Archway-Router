@@ -350,7 +350,8 @@ and later requests succeed on the next target with no error returned.
 
 The original Archway desktop-style workspace is available as a separate
 browser-hosted, local-only bridge to the existing Go gateway. No native
-desktop installer or persistent conversation store is included yet.
+desktop installer is included yet. History is session-only by default, with
+opt-in encrypted local persistence.
 
 ```sh
 # Terminal 1: existing gateway, with your config and provider keys
@@ -360,5 +361,12 @@ go run ./cmd/archway-desktop -gateway http://127.0.0.1:8787
 ```
 
 Use a gateway **client key** to connect, select a route and stream text
-chat. The workspace keeps the key and chats in tab memory; gateway logging
-and provider policies still apply. See [Milestone 1 architecture](docs/MILESTONE_1.md).
+chat. The workspace keeps client credentials in tab memory. To enable encrypted
+history, start with `-history-file /private/path/archway-history.json`, open the
+full printed URL (including its fragment), and unlock History & privacy using a
+unique passphrase. Gateway logging and provider policies still apply.
+
+The Models dialog shows route capability and execution metadata and offers
+provider management using a separate gateway admin token. Managed provider
+keys use the existing gateway vault (requires `ARCHWAY_MASTER_KEY`). See
+[Milestone 1 architecture](docs/MILESTONE_1.md).

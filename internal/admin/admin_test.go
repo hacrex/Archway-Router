@@ -311,3 +311,35 @@ func TestBudgetAPI(t *testing.T) {
 		t.Fatal("budget write needs the token")
 	}
 }
+
+func TestCreateOnlyComboDoesNotOverwrite(t *testing.T) {
+	srv, _ := setup(t)
+	body := `{"strategy":"priority","targets":[{"provider":"p","model":"first"}]}`
+	create := func(name, body string) int {
+		req, _ := http.NewRequest("POST", srv.URL+"/admin/api/combos/"+name, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		return res.StatusCode
+	}
+	if got := create("new", body); got != 200 {
+		t.Fatal(got)
+	}
+	if got := create("new", strings.ReplaceAll(body, "first", "second")); got != 412 {
+		t.Fatal(got)
+	}
+	if got := create("c", body); got != 412 {
+		t.Fatal(got)
+	}
+	_, view := call(t, srv, "GET", "/admin/api/config", tok, "")
+	if !strings.Contains(view, `"model":"first"`) || strings.Contains(view, `"model":"second"`) {
+		t.Fatal(view)
+	}
+	// Legacy PUT retains its existing upsert semantics.
+	if res, _ := call(t, srv, "PUT", "/admin/api/combos/new", tok, strings.ReplaceAll(body, "first", "second")); res.StatusCode != 200 {
+		t.Fatal(res.StatusCode)
+	}
+}

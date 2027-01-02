@@ -72,6 +72,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /admin/api/providers/{name}", s.guard(s.deleteProvider))
 	mux.HandleFunc("GET /admin/api/discover", s.guard(s.discover))
 	mux.HandleFunc("PUT /admin/api/combos/{name}", s.guard(s.upsertCombo))
+	mux.HandleFunc("POST /admin/api/combos/{name}", s.guard(s.upsertCombo))
 	mux.HandleFunc("DELETE /admin/api/combos/{name}", s.guard(s.deleteCombo))
 	mux.HandleFunc("GET /admin/api/aliases", s.guard(s.getAliases))
 	mux.HandleFunc("POST /admin/api/aliases", s.guard(s.putAliases))
@@ -385,7 +386,16 @@ func (s *Server) upsertCombo(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid JSON body")
 		return
 	}
-	if err := s.Manager.UpsertCombo(config.Combo{Name: r.PathValue("name"), Strategy: in.Strategy, Targets: in.Targets}); err != nil {
+	combo := config.Combo{Name: r.PathValue("name"), Strategy: in.Strategy, Targets: in.Targets}
+	save := s.Manager.UpsertCombo
+	if r.Method == http.MethodPost {
+		save = s.Manager.CreateCombo
+	}
+	if err := save(combo); err != nil {
+		if errors.Is(err, managed.ErrComboExists) {
+			writeErr(w, 412, "combo already exists")
+			return
+		}
 		writeErr(w, 400, err.Error())
 		return
 	}

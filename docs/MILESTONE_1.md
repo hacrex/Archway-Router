@@ -79,7 +79,7 @@ upstream itself performs local inference.
 
 Do not paste a provider key or admin token into the workspace; it expects
 the gateway client key. Close/reload the window to clear its in-memory key
-and conversations. Browser/OS extensions, clipboard, process memory,
+and unlocked conversations. Encrypted history can be restored separately. Browser/OS extensions, clipboard, process memory,
 gateway request logs and configured upstream policies are outside the
 workspace's storage promise.
 
@@ -88,14 +88,14 @@ workspace's storage promise.
 ```sh
 go test -race -count=1 ./...
 go vet ./...
-node --test internal/workspace/web/stream.test.mjs
+node --test internal/workspace/web/*.test.mjs
 go build -o archway-desktop ./cmd/archway-desktop
 ```
 
 - Loopback-only fixed upstream and host; cross-site request guard; rejected
   redirects; strict route/method allowlist; no unrelated forwarded headers.
 - Stream incremental chunks with upstream cancellation on disconnect.
-- Token and conversation data not persisted by the workspace.
+- Client/admin tokens are never persisted by the workspace; B04 optionally stores only encrypted conversation data.
 - Text-only chat, in-session multiple conversations, model picker, stop,
   neutral routing label, connection dialog, theme switching, responsive layout.
 - No tags, distribution, external provider provisioning, or native installer
@@ -109,13 +109,113 @@ go build -o archway-desktop ./cmd/archway-desktop
 | B01 | Workspace architecture and isolated Go bridge | Implemented preview |
 | B02 | Original visual design, responsive workspace, theme | Implemented preview |
 | B03 | Text chat, SSE, model routes, cancel, errors | Initial implementation |
-| B04 | Persistent conversations, migrations, export/delete, storage encryption decisions | Next |
-| B05 | Provider management, capability display, multi-model picker and BYOK through gateway | Planned |
+| B04 | Opt-in persistent conversations, search, rename, export/delete, versioned encrypted storage | Implemented preview |
+| B05 | Provider management, capability display, searchable model picker and BYOK through gateway | Implemented preview |
 | B06 | Native shell lifecycle, privacy controls, OS keychain and local-only indicators | Planned |
 | B07 | Native cross-platform builds/installers and signing/release validation | Planned |
 
 The prototype intentionally does not yet support file attachments, image
 inputs, markdown rendering, tools, RAG, MCP or agents. Those require
 separate bounded rendering/data and permission controls. Session transcript
-history is volatile, not persistent. Native shell and local runtime
+history is volatile by default; B04 adds optional encrypted persistence. Native shell and local runtime
 management are not implemented by this initial workspace.
+
+## M1-B04: encrypted local history
+
+Default remains session-only; no history file is created unless explicitly enabled.
+Use a directory accessible only to your OS account:
+
+```sh
+go run ./cmd/archway-desktop -gateway http://127.0.0.1:8787 -history-file "$HOME/.archway/workspace-history.json"
+```
+
+Open the complete printed workspace URL, including its fragment. This
+random per-launch history access token is separate from the passphrase and
+prevents other localhost origins/processes without the token from using
+the history API. Treat the full URL as private. The token is not the
+encryption key. Use History & privacy to enable/unlock, and enter a unique
+strong passphrase (at least 12 characters). The browser derives a
+non-extractable AES-256-GCM key with PBKDF2-SHA256 (600,000 iterations and a
+random 128-bit salt); each snapshot uses a new random 96-bit nonce and
+version-bound authenticated data. The bridge receives only a ciphertext
+envelope. Neither the passphrase nor the client/admin/provider credentials
+are included in the snapshot schema. Messages themselves could contain
+sensitive user-entered text. No browser localStorage/IndexedDB persistence.
+
+The Go bridge uses a bounded versioned envelope, stable cross-process
+file lock, atomic temporary-file replacement with file sync, and revision
+compare-and-swap. Stale updates fail rather than overwrite another window;
+export unsaved work before locking/reopening. The file is created with
+0600 permissions where supported; on Windows use a private user directory
+with appropriate ACLs. There is no multi-user sharing or recovery password.
+Unknown versions and damaged files are rejected without replacement. V1
+is the initial history schema (there is no prior on-disk schema to migrate);
+future migrations must authenticate/decrypt old data and never overwrite
+unknown versions. Limit: 300 conversations, 120 messages per conversation,
+8 MiB plaintext-scale snapshot; export and delete older conversations.
+
+Chat data is saved on submit (including an interrupted marker), completion,
+rename, model change and delete. A tab closed during an outstanding write
+can lose the last update; check the visible save status. Search covers
+titles and text in the unlocked workspace. Exports are deliberately
+plaintext JSON after confirmation; deletion replaces the encrypted
+snapshot but does not guarantee physical secure erasure, remove exports,
+backup snapshots, or gateway logs. Lock clears visible/in-memory chat
+state; it does not revoke gateway keys or protect against compromised
+browser extensions, OS processes or memory inspection. Reopen after a
+bridge restart using the new printed URL and the same history passphrase.
+
+## M1-B05: model capabilities and provider management
+
+The model picker lists client-key-authorized routes, searches route names,
+and remembers the selected route per saved conversation. Model details
+consume existing /v1/archway/capabilities, display effective features and
+declared local/cloud/unknown/mixed execution, and avoid guessing from
+model names. Local classification is not proof of private execution.
+Eligible targets reflect gateway/key policy; a route can still be
+unavailable or blocked at inference. Optional max_tokens is validated
+and forwarded for strict-budget compatibility; default remains absent.
+
+The management dialog requires the separately configured
+ARCHWAY_ADMIN_TOKEN (never substitute a client or provider key).
+It calls only gateway admin config, provider save, catalog discovery and
+an additive create-only POST /admin/api/combos/{name}. Legacy PUT upserts
+continue unchanged. The new POST is atomic within the existing manager
+and refuses an existing name, including config-file combos. Use the
+matching gateway build for new route creation; an older gateway continues
+to serve chat and existing management calls but does not accept the new
+POST. Config-file providers are read-only here; managed OpenAI-compatible
+providers can be added/edited with their current quota settings retained.
+Existing non-OpenAI providers are still usable via configured routes.
+For provider keys, configure ARCHWAY_MASTER_KEY as documented in README;
+gateway AES-GCM vault is authoritative. Blank keys preserve the existing
+set, replacement replaces it, and removal is explicit. No secrets or key
+hints are returned to the workspace editor; admin token is kept in tab
+memory only while the dialog is open. Avoid concurrent provider edits
+with other admin clients (the existing provider upsert is not versioned).
+Catalog discovery is explicit and can contact configured cloud endpoints.
+All traffic goes through gateway policy. New routes are single-target
+priority; user-key permissions must allow them to appear in model picker.
+
+Not yet included: native installers, OS keychain integration, model
+download/load/delete/runtime lifecycle, provider deletion, native
+Anthropic/Gemini provider creation, advanced multi-target routing editor,
+import of plaintext exports, or full migration/backup UI. Use existing
+gateway admin/config for advanced routing and provider operations.
+
+### Reproduce browser smoke
+
+With Python Playwright installed separately and an available Chromium
+executable, build both binaries and run the optional test against a local mock
+provider (no live inference or remote providers):
+
+```sh
+go build -o /tmp/archway-gateway ./cmd/archway
+go build -o /tmp/archway-workspace ./cmd/archway-desktop
+python scripts/smoke-workspace-browser.py --gateway /tmp/archway-gateway --workspace /tmp/archway-workspace --browser /path/to/chromium
+```
+
+It verifies encrypted recovery after a workspace restart, incorrect passphrase
+rejection, rename/search/export/delete, capability discovery, encrypted BYOK,
+catalog lookup and route creation. Playwright is a test-only optional tool,
+not a workspace runtime dependency.
