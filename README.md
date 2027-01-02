@@ -390,3 +390,11 @@ macOS DMG and Windows portable/PowerShell installation previews are separate
 from the original Go release archives. They are unsigned previews (macOS
 ad-hoc only); production signing and platform acceptance are pending.
 See [M1 desktop architecture and security](docs/MILESTONE_1.md).
+
+## Local Ollama runtime management (M2 preview)
+
+Use `archway runtime help` to discover local runtime diagnostics, installed and
+running model inventories, and explicitly confirmed model downloads/deletion.
+This operator CLI requires an already running Ollama daemon; it does not
+install one, change the workspace UI, or guarantee offline execution.
+See [M2 runtime management](docs/MILESTONE_2.md) for usage and limitations.

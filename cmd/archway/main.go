@@ -31,6 +31,7 @@ import (
 
 const usage = `archway <command> [flags]
 
+  runtime                   manage an existing local Ollama runtime (runtime help)
   setup                     create your config, secrets and state folder (safe to re-run)
   serve                     start the gateway
   service install|uninstall|status
@@ -62,6 +63,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "runtime":
+		err = runtimeCmd(os.Args[2:])
 	case "setup":
 		err = setupCmd(os.Args[2:])
 	case "doctor":
