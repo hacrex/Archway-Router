@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -127,9 +128,14 @@ func loadAll(base *config.Config) (*managed.Manager, error) {
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	requiredListen := fs.String("require-listen", "", "reject config unless its listen address exactly matches (desktop lifecycle)")
+	parentStdin := fs.Bool("parent-stdin", false, "stop when owning desktop process closes stdin")
 	base, err := loadCfg(fs, args)
 	if err != nil {
 		return err
+	}
+	if *requiredListen != "" && base.Listen != *requiredListen {
+		return errors.New("gateway listen address differs from desktop endpoint")
 	}
 	mgr, err := loadAll(base)
 	if err != nil {
@@ -229,6 +235,9 @@ func serve(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if *parentStdin {
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
+	}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -255,7 +264,18 @@ func serve(args []string) error {
 	}
 
 	log.Info("archway listening", "addr", cfg.Listen, "providers", len(cfg.Providers), "combos", len(cfg.Combos))
-	if err := hs.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+	if *parentStdin {
+		listener, err := net.Listen("tcp", cfg.Listen)
+		if err != nil {
+			return err
+		}
+		defer listener.Close()
+		// The desktop parent waits for this only after the bind succeeds.
+		fmt.Printf("Archway gateway ready: %s\n", cfg.Listen)
+		if err = hs.Serve(listener); !errors.Is(err, http.ErrServerClosed) {
+			return err
+		}
+	} else if err := hs.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

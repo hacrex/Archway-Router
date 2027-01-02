@@ -28,3 +28,13 @@ launch.key
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Desktop workspace preview build output
+/archway-desktop
+/archway-desktop.exe
+
+# Native desktop and Python build tools
+/desktop/bin/
+/desktop/node_modules/
+/desktop/dist/
+__pycache__/

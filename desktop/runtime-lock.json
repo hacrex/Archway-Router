@@ -1,0 +1,13 @@
+{
+  "version": "45.8.3",
+  "source": "https://github.com/electron/electron/releases/download/v45.8.3/SHASUMS256.txt",
+  "license": "MIT and bundled Chromium third-party notices",
+  "sha256": {
+    "linux-x64": "274b637d90afc70e027efac2423161769b4ccc953c3af248d0287af6e6fe5d4c",
+    "linux-arm64": "25f49e194042f771abd72b5524ed4750112d4da7101a3ee35f788c8ddbe1f447",
+    "darwin-x64": "f95e531c5e2c6ecc4f867b9b8f3e5d636115e4f4cd55b34acc74ff43e6119a5b",
+    "darwin-arm64": "84f1ec67f762bcdefc201c230cbbf289259e9e095ff7327094f6a3c9776a9cb2",
+    "win32-x64": "ecd177071a451c969516cc945187ea1c9dcd5c95804c852081e8d36a994c7600",
+    "win32-arm64": "e247a247a9fb8751a72dedffa3fee00017a5b734f0a33afd83c76916e087753f"
+  }
+}

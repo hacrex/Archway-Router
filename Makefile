@@ -9,3 +9,9 @@ release:
 	sh scripts/build-release.sh $(or $(VERSION),dev)
 install: build
 	./archway setup
+
+.PHONY: desktop desktop-run
+desktop:
+	CGO_ENABLED=0 go build -trimpath -o archway-desktop ./cmd/archway-desktop
+desktop-run: desktop
+	./archway-desktop

@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Archway AI — Workspace</title>
+<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+    <div class="brand"><img src="/icon.svg" alt="" width="40" height="40"><div><strong>ARCHWAY<span> AI</span></strong><small>Personal workspace</small></div><button id="close-sidebar" class="icon-btn mobile-menu" aria-label="Close conversations">×</button></div>
+    <button class="primary new-chat" id="new-chat"><span aria-hidden="true">＋</span> New chat <kbd>Ctrl K</kbd></button>
+    <div class="nav-label">Workspace</div>
+    <nav class="nav"><button class="nav-item active" id="chat-nav" aria-current="page"><span class="nav-icon" aria-hidden="true">◫</span> Chat</button><button class="nav-item" id="models-nav"><span class="nav-icon" aria-hidden="true">◈</span> Models</button></nav>
+    <div class="nav-label history-label">Conversations <span id="history-count">0</span></div>
+    <input id="history-search" class="sidebar-search" aria-label="Search conversations" placeholder="Search chats" maxlength="120"><div id="history" class="history" aria-label="Conversations"></div><button class="nav-item" id="history-settings">◉ History &amp; privacy</button><small id="history-status" class="storage-status" role="status">Session only</small>
+    <div class="sidebar-bottom">
+      <div class="connection"><span id="connection-dot" class="dot"></span><div><strong id="connection-state">Disconnected</strong><small id="connection-desc">Connect your gateway</small></div></div>
+      <button class="nav-item" id="settings-nav"><span class="nav-icon" aria-hidden="true">⚙</span> Settings</button>
+      <button class="nav-item" id="theme-toggle"><span class="nav-icon" aria-hidden="true">◐</span><span id="theme-label">Dark mode</span></button>
+      <div class="sidebar-foot" id="workspace-mode">ARCHWAY / WORKSPACE PREVIEW</div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div class="top-left"><button id="menu-toggle" class="icon-btn mobile-menu" aria-label="Toggle conversations" aria-controls="sidebar" aria-expanded="false">☰</button><div><span class="eyebrow">Workspace</span><h1 id="chat-title">New conversation</h1></div></div>
+      <div class="top-actions"><label for="model-picker" class="model-label">Model</label><select id="model-picker" aria-label="Select model" disabled><option value="">Connect to load models</option></select><button class="icon-btn" id="chat-actions" aria-label="Conversation actions" title="Conversation actions">⋯</button><button class="icon-btn" id="connect-button" aria-label="Connection settings" title="Connection settings">⚙</button></div>
+    </header>
+    <section class="conversation" id="conversation" aria-label="Conversation">
+      <div id="welcome" class="welcome">
+        <div class="welcome-mark"><img src="/icon.svg" alt="" width="58" height="58"></div>
+        <h2>Think without<br>boundaries.</h2>
+        <p>One workspace. Every model.</p>
+        <div class="suggestions" aria-label="Prompt suggestions">
+          <button class="suggestion" data-prompt="Help me design a reliable system architecture for a new project."><span aria-hidden="true">⌘</span><strong>Build something</strong><small>Explore a system design</small></button>
+          <button class="suggestion" data-prompt="Explain a complex technical topic in simple steps."><span aria-hidden="true">✳</span><strong>Learn something</strong><small>Break down a concept</small></button>
+          <button class="suggestion" data-prompt="Help me turn an idea into a practical action plan."><span aria-hidden="true">↗</span><strong>Plan something</strong><small>Move from idea to action</small></button>
+        </div>
+      </div>
+      <div id="messages" class="messages" aria-live="polite"></div>
+    </section>
+    <div class="composer-wrap">
+      <div id="notice" class="notice" role="status" hidden></div>
+      <form id="composer" class="composer">
+        <label class="sr-only" for="prompt">Message</label><textarea id="prompt" rows="3" maxlength="32768" placeholder="Ask anything, explore ideas, build something…"></textarea>
+        <div class="composer-bar"><div class="composer-meta"><span class="dot amber"></span><span id="route-label">Gateway routing</span><span id="policy-label" class="policy-label" title="Gateway egress policy; upstream runtime activity is not verified">Policy unverified</span><button type="button" class="text-btn" id="clear-prompt" hidden>Clear</button></div><div class="composer-actions"><button type="button" id="stop" class="secondary" hidden>■ Stop</button><button type="submit" id="send" class="send" disabled aria-label="Send message">Send <span aria-hidden="true">↑</span></button></div></div>
+      </form>
+      <div class="footer-note"><span><span id="privacy-note">Session only. </span>Inference follows gateway policy.</span><span class="shortcut">Enter to send · Shift + Enter for a new line</span></div>
+    </div>
+  </main>
+</div>
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="connect-form" class="dialog-form">
+    <header class="dialog-head"><div><h2 id="settings-title">Gateway connection</h2><p>Use a client key from your existing Archway Router.</p></div><button type="button" class="icon-btn" id="close-settings" aria-label="Close settings">×</button></header>
+    <label for="client-key">Gateway client key</label>
+    <input type="password" id="client-key" autocomplete="off" spellcheck="false" placeholder="Paste your client key" required>
+    <p class="field-note">By default, the client key is held in memory only. Desktop users can separately opt in to OS-protected key storage. Provider keys remain in the gateway.</p>
+    <label class="check-line"><input type="checkbox" id="require-local"> Require verified local-only gateway policy</label><p class="field-note">When enabled, chat is rejected unless the gateway confirms local-only enforcement. A local endpoint alone is not proof of offline inference.</p><div id="desktop-controls" hidden><div class="divider-line"></div><p id="desktop-status" class="field-note" role="status"></p><label class="check-line"><input type="checkbox" id="remember-key"> Remember client key using OS protection</label><div class="dialog-actions"><button type="button" id="use-saved-key" class="secondary">Use saved key</button><button type="button" id="forget-saved-key" class="secondary">Forget saved key</button></div><div class="dialog-actions"><button type="button" id="start-gateway" class="secondary">Start configured gateway</button><button type="button" id="stop-gateway" class="secondary">Stop owned gateway</button></div></div><div id="connect-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions"><button type="button" id="disconnect" class="secondary">Disconnect</button><button type="submit" class="primary" id="connect-submit">Connect</button></div>
+  </form>
+</dialog>
+<dialog id="models" aria-labelledby="models-title">
+  <div class="dialog-form"><header class="dialog-head"><div><h2 id="models-title">Available models</h2><p>Routes and models from your gateway.</p></div><button type="button" class="icon-btn" id="close-models" aria-label="Close models">×</button></header><label for="model-search">Find a route</label><input id="model-search" placeholder="Search models" maxlength="120"><div class="model-list" id="model-list"></div><div id="model-details" class="model-details" role="status"></div><label for="max-tokens">Maximum response tokens (optional)</label><input id="max-tokens" type="number" min="1" max="131072" placeholder="Gateway default"><p class="field-note">Some strict gateway budgets require an explicit output limit.</p><div class="dialog-actions"><button class="secondary" id="refresh-models">Refresh models</button><button class="primary" id="providers-nav">Manage providers</button></div></div>
+</dialog>
+<dialog id="history-dialog" aria-labelledby="history-title"><form id="history-form" class="dialog-form"><header class="dialog-head"><div><h2 id="history-title">History &amp; privacy</h2><p>Encrypted history is optional and uses a separate passphrase.</p></div><button type="button" class="icon-btn" data-close="history-dialog" aria-label="Close">×</button></header><label for="history-pass">History passphrase</label><input id="history-pass" type="password" autocomplete="off" minlength="12" maxlength="1024"><label for="history-repeat">Repeat passphrase (new history only)</label><input id="history-repeat" type="password" autocomplete="off" maxlength="1024"><p class="field-note">Use a strong, unique passphrase. There is no recovery. In browser mode, start with --history-file and open the full printed URL. Desktop mode uses its private app directory. Keys and passphrase are not saved.</p><p id="history-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" class="secondary" id="history-lock">Lock history</button><button type="submit" class="primary" id="history-unlock">Unlock / enable</button></div><button type="button" class="secondary" id="export-all">Export all chats (unencrypted JSON)</button></form></dialog>
+<dialog id="chat-dialog" aria-labelledby="chat-action-title"><form id="rename-form" class="dialog-form"><header class="dialog-head"><h2 id="chat-action-title">Conversation</h2><button type="button" class="icon-btn" data-close="chat-dialog" aria-label="Close">×</button></header><label for="rename-chat">Title</label><input id="rename-chat" maxlength="120" required><div class="dialog-actions"><button type="submit" class="primary">Rename</button><button type="button" class="secondary" id="export-chat">Export JSON</button><button type="button" class="secondary danger" id="delete-chat">Delete</button></div></form></dialog>
+<dialog id="providers-dialog" aria-labelledby="providers-title"><div class="dialog-form"><header class="dialog-head"><div><h2 id="providers-title">Provider management</h2><p>Changes are applied by the existing gateway admin service.</p></div><button type="button" class="icon-btn" data-close="providers-dialog" aria-label="Close">×</button></header>
+<form id="admin-form" class="subform"><label for="admin-token">Gateway admin token</label><input id="admin-token" type="password" autocomplete="off" placeholder="Not your client key" required><button class="primary" type="submit">Unlock management</button></form>
+<div id="provider-editor" hidden><label for="provider-select">Configured providers</label><select id="provider-select"></select>
+<form id="provider-form" class="subform"><label for="provider-name">Provider name</label><input id="provider-name" required pattern="[a-z0-9_-]{1,40}" maxlength="40"><label for="provider-url">Provider base URL</label><input id="provider-url" type="url" required placeholder="http://127.0.0.1:11434/v1"><label for="provider-execution">Execution classification</label><select id="provider-execution"><option value="unknown">Unknown</option><option value="local">Local</option><option value="cloud">Cloud</option></select><label for="provider-key">Replacement API key (optional)</label><input id="provider-key" type="password" maxlength="512" autocomplete="off"><label class="check-line"><input id="provider-clear" type="checkbox"> Remove existing keys</label><p class="field-note">Blank keeps existing keys. Changing the origin requires explicit replacement or removal. Provider secrets are encrypted by the gateway when ARCHWAY_MASTER_KEY is configured.</p><button id="provider-save" type="submit" class="primary">Save provider</button></form>
+<div class="divider-line"></div><form id="route-form" class="subform"><h3>Create a model route</h3><label for="route-provider">Provider</label><select id="route-provider" required></select><button type="button" id="catalog-load" class="secondary">Fetch provider catalog</button><label for="route-model">Model ID</label><input id="route-model" list="catalog-options" maxlength="1024" required placeholder="Model ID from provider"><datalist id="catalog-options"></datalist><label for="route-name">New route name</label><input id="route-name" required pattern="[a-z0-9_-]{1,40}" maxlength="40"><button type="submit" class="primary">Create route</button><p class="field-note">Single-target priority route. Client-key scope and gateway policy still apply. Catalog retrieval may contact a configured cloud provider.</p></form></div><p id="admin-status" role="status" class="field-note"></p></div></dialog>
+<noscript>Archway Workspace requires JavaScript to stream chat responses.</noscript>
+</body>
+</html>

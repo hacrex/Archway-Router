@@ -56,3 +56,38 @@ func TestCachedUsageDoesNotSettleStrictHold(t *testing.T) {
 		t.Fatalf("usage %d %d, complete=%v", in, out, u.Complete(false))
 	}
 }
+
+func TestChatRequireLocalPolicy(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer up.Close()
+	e := setupWithConfig(t, &config.Config{Providers: []config.Provider{{Name: "p", Type: "openai", Execution: "local", BaseURL: up.URL}}, Combos: []config.Combo{{Name: "m", Strategy: "priority", Targets: []config.Target{{Provider: "p", Model: "model"}}}}})
+	scoped, _, err := e.keys.CreateScoped("local", nil, nil, "local_only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token string
+		want  int
+	}{{e.token, 403}, {scoped, 200}} {
+		req, _ := http.NewRequest("POST", e.srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"test"}]}`))
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Archway-Require-Local", "1")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != tc.want {
+			t.Fatalf("got %d want %d", res.StatusCode, tc.want)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatal(hits.Load())
+	}
+}

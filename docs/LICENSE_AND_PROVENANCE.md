@@ -3,9 +3,9 @@
 ## Current source and dependency inventory
 
 - Archway repository source: MIT (root LICENSE, copyright notice retained).
-- Go module: github.com/example/archway, go 1.24. No project external Go
-  modules, go.sum, npm package manifest or bundled third-party AI runtime in
-  this release. The admin HTML, JS, CSS remain embedded source.
+- Go gateway module: github.com/example/archway, go 1.24. No project external Go
+  modules, go.sum or bundled third-party AI runtime in the gateway release.
+  The optional separate M1 desktop package has its own runtime lock and notice inventory. The admin HTML, JS, CSS remain embedded source.
 - Go 1.26.12 runtime and standard library: BSD-3-Clause with Go patent notice.
   The toolchain separately bundles golang.org/x/crypto, x/net, x/sys and x/text
   under BSD-3-Clause; exact versions and actually imported packages vary by
@@ -80,3 +80,18 @@ gh attestation verify archway_linux_amd64.tar.gz --repo hacrex/Archway-Router
 
 No vendor-signed Windows/macOS code-signing certificates are configured.
 No external competitor license clearance is granted by this gate.
+
+
+## M1 desktop addition (separate preview artifacts)
+
+The optional desktop shell uses official Electron 45.8.3 prebuilt archives.
+The checksum lock records the six exact platform archive digests from the
+official release SHASUMS256 file. Electron is MIT licensed and ships
+Chromium/other component notices (LICENSES.chromium.html); the packaging
+script retains these plus the Archway and reviewed Go toolchain notices.
+No Electron source or binary is committed, and no npm dependency graph
+is installed. The existing Go-only SBOM and release gate remain unchanged.
+Review Electron/Chromium/Node vulnerability and support status, OS
+dependencies and component-level redistribution terms before production
+distribution. Preview build evidence is not complete desktop SBOM or
+code signing. See docs/MILESTONE_1.md for package and signing limitations.

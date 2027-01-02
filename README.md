@@ -345,3 +345,48 @@ make test        # go vet + go test -race
 Provider failures are simulated with `httptest` servers. The phase 2 exit check
 is covered by `TestProviderKilledMidSession`: a provider is shut down mid-session
 and later requests succeed on the next target with no error returned.
+
+## Archway AI workspace preview (M1)
+
+The original Archway desktop-style workspace is available as a separate
+browser-hosted, local-only bridge to the existing Go gateway. No native
+desktop installer is required to run the browser preview. History is session-only
+by default, with opt-in encrypted local persistence. Separate native desktop
+preview packages are built below.
+
+```sh
+# Terminal 1: existing gateway, with your config and provider keys
+go run ./cmd/archway serve -config config.json
+# Terminal 2: workspace (open the printed loopback URL)
+go run ./cmd/archway-desktop -gateway http://127.0.0.1:8787
+```
+
+Use a gateway **client key** to connect, select a route and stream text
+chat. The workspace keeps client credentials in tab memory. To enable encrypted
+history, start with `-history-file /private/path/archway-history.json`, open the
+full printed URL (including its fragment), and unlock History & privacy using a
+unique passphrase. Gateway logging and provider policies still apply.
+
+The Models dialog shows route capability and execution metadata and offers
+provider management using a separate gateway admin token. Managed provider
+keys use the existing gateway vault (requires `ARCHWAY_MASTER_KEY`). See
+[Milestone 1 architecture](docs/MILESTONE_1.md).
+
+
+### Native Archway AI desktop preview
+
+The optional Electron host uses the existing embedded workspace, not a
+replacement gateway. Package on the matching platform:
+
+```sh
+python scripts/package-desktop.py
+python scripts/verify-desktop.py dist/desktop
+```
+
+The desktop can attach to an existing loopback gateway or start a selected
+gateway config as an owned process, enforce a verified local-only chat policy,
+and opt in to OS-protected client-key storage where supported. Linux .deb,
+macOS DMG and Windows portable/PowerShell installation previews are separate
+from the original Go release archives. They are unsigned previews (macOS
+ad-hoc only); production signing and platform acceptance are pending.
+See [M1 desktop architecture and security](docs/MILESTONE_1.md).
