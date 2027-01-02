@@ -8,7 +8,9 @@ import (
 	"net/http"
 	"regexp"
 
+	"bytes"
 	"github.com/example/archway/internal/config"
+	"github.com/example/archway/internal/localruntime"
 	"github.com/example/archway/internal/managed"
 )
 
@@ -27,6 +29,20 @@ func adminBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
 	if err != nil {
 		return invalid(413, "management request too large")
+	}
+	if r.URL.Path == "/api/runtime/start" || r.URL.Path == "/api/runtime/cancel" {
+		var in struct {
+			Action  string `json:"action,omitempty"`
+			Model   string `json:"model,omitempty"`
+			Confirm bool   `json:"confirm,omitempty"`
+			ID      uint64 `json:"id,omitempty"`
+		}
+		d := json.NewDecoder(bytes.NewReader(raw))
+		d.DisallowUnknownFields()
+		if len(raw) > 4096 || d.Decode(&in) != nil || d.Decode(new(any)) != io.EOF {
+			return invalid(400, "invalid runtime request")
+		}
+		return json.Marshal(in)
 	}
 	if r.URL.Path == "/api/provider-save" {
 		var in managed.ProviderInput
@@ -51,6 +67,18 @@ func adminBody(w http.ResponseWriter, r *http.Request) ([]byte, error) {
 // aliases, billing configuration, or arbitrary upstream catalog metadata.
 func managementResponse(path string, raw []byte) ([]byte, error) {
 	switch path {
+	case "/api/runtime/status":
+		var v localruntime.Snapshot
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, err
+		}
+		return json.Marshal(v)
+	case "/api/runtime/operation", "/api/runtime/start", "/api/runtime/cancel":
+		var v localruntime.Operation
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return nil, err
+		}
+		return json.Marshal(v)
 	case "/api/provider-config":
 		type provider struct {
 			Name          string `json:"name"`

@@ -390,3 +390,20 @@ macOS DMG and Windows portable/PowerShell installation previews are separate
 from the original Go release archives. They are unsigned previews (macOS
 ad-hoc only); production signing and platform acceptance are pending.
 See [M1 desktop architecture and security](docs/MILESTONE_1.md).
+
+## Local runtime management (M2 preview)
+
+Use `archway runtime help` to discover local runtime diagnostics, installed and
+running model inventories, and explicitly confirmed model downloads/deletion.
+This operator CLI requires an already running Ollama daemon; it does not
+install one, change the workspace UI, or guarantee offline execution.
+Use `archway runtime hardware` and `archway runtime fit -size-bytes 4294967296`
+for best-effort host capacity and model-fit estimates. The authenticated
+workspace runtime API is opt-in via `archway serve -ollama-endpoint URL`.
+For llama.cpp or LM Studio use `archway runtime status -runtime llamacpp`
+or `archway runtime status -runtime lmstudio`. These adapters expose observed
+catalogs and available inventory, not universal lifecycle mutations.
+Use `archway runtime scan -directory DIR`, `inspect -file MODEL.gguf`,
+`hash -file PATH`, or `verify -file PATH -sha256 HEX` for local discovery,
+metadata inspection and file integrity checks without loading a model.
+See [M2 runtime management](docs/MILESTONE_2.md) for usage and limitations.
