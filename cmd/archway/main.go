@@ -132,6 +132,8 @@ func loadAll(base *config.Config) (*managed.Manager, error) {
 
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	runtimeKind := fs.String("runtime-kind", "", "opt-in runtime kind: ollama, llamacpp, lmstudio")
+	runtimeEndpoint := fs.String("runtime-endpoint", "", "opt-in local runtime endpoint")
 	ollamaEndpoint := fs.String("ollama-endpoint", "", "opt-in local Ollama management endpoint")
 	requiredListen := fs.String("require-listen", "", "reject config unless its listen address exactly matches (desktop lifecycle)")
 	parentStdin := fs.Bool("parent-stdin", false, "stop when owning desktop process closes stdin")
@@ -151,6 +153,26 @@ func serve(args []string) error {
 	if endpoint == "" {
 		endpoint = os.Getenv("ARCHWAY_OLLAMA_ENDPOINT")
 	}
+	kind := *runtimeKind
+	if kind == "" {
+		kind = os.Getenv("ARCHWAY_RUNTIME_KIND")
+	}
+	generic := *runtimeEndpoint
+	if generic == "" {
+		generic = os.Getenv("ARCHWAY_RUNTIME_ENDPOINT")
+	}
+	if endpoint != "" && (generic != "" || (kind != "" && kind != localruntime.Ollama)) {
+		return errors.New("conflicting legacy Ollama and runtime settings")
+	}
+	if generic != "" {
+		endpoint = generic
+	}
+	if kind != "" && endpoint == "" {
+		return errors.New("runtime kind requires an explicit runtime endpoint")
+	}
+	if kind == "" {
+		kind = localruntime.Ollama
+	}
 	var runtimeService *localruntime.Service
 	if endpoint != "" {
 		host, _, _ := net.SplitHostPort(cfg.Listen)
@@ -163,7 +185,7 @@ func serve(args []string) error {
 		if cfg.NetworkPolicy == "cloud_only" {
 			return errors.New("runtime management unavailable in cloud-only mode")
 		}
-		client, err := localruntime.New(endpoint)
+		client, err := localruntime.Open(kind, endpoint, os.Getenv("ARCHWAY_RUNTIME_API_TOKEN"))
 		if err != nil {
 			return err
 		}

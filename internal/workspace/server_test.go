@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"github.com/example/archway/internal/admin"
+	"github.com/example/archway/internal/localruntime"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -215,5 +217,47 @@ func TestRuntimeBridge(t *testing.T) {
 	}
 	if hits.Load() != 1 {
 		t.Fatal(hits.Load())
+	}
+}
+
+func TestCompatibleRuntimeThroughWorkspace(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer upstream-fixture" {
+			t.Error("runtime token not forwarded")
+		}
+		if r.Method != "GET" {
+			t.Error("unexpected mutation")
+		}
+		switch r.URL.Path {
+		case "/v1/models":
+			io.WriteString(w, `{"data":[{"id":"fixture-model"}]}`)
+		case "/health":
+			io.WriteString(w, `{"status":"ok"}`)
+		default:
+			t.Error(r.URL.Path)
+		}
+	}))
+	defer up.Close()
+	adapter, err := localruntime.Open(localruntime.LlamaCPP, up.URL, "upstream-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := localruntime.NewService(adapter, true)
+	defer svc.Close()
+	gateway := httptest.NewServer((&admin.Server{Token: "test-admin-fixture", Runtime: svc}).Handler())
+	defer gateway.Close()
+	h, err := New(gateway.URL, host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{"X-Archway-Workspace": "1", "X-Archway-Admin": "Bearer test-admin-fixture", "Content-Type": "application/json"}
+	r := call(h, "GET", "/api/runtime/status", "", headers)
+	var snap localruntime.Snapshot
+	if r.Code != 200 || json.Unmarshal(r.Body.Bytes(), &snap) != nil || snap.Runtime != localruntime.LlamaCPP || snap.State != "ready" || len(snap.Catalog) != 1 || snap.Capabilities.RunningKnown || snap.Capabilities.Lifecycle || strings.Contains(r.Body.String(), "upstream-fixture") {
+		t.Fatal(r.Code, r.Body)
+	}
+	r = call(h, "POST", "/api/runtime/start", `{"action":"load","model":"fixture-model"}`, headers)
+	if r.Code != 403 {
+		t.Fatal(r.Code, r.Body)
 	}
 }

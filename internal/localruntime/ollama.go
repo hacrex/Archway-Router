@@ -1,4 +1,4 @@
-// Package localruntime manages an operator-selected, loopback Ollama daemon.
+// Package localruntime manages operator-selected, loopback local runtime servers.
 // It does not route inference or certify that the daemon itself is offline.
 package localruntime
 
@@ -49,6 +49,7 @@ type Progress struct {
 }
 type Client struct {
 	endpoint string
+	token    string
 	http     *http.Client
 }
 
@@ -73,6 +74,15 @@ func validModel(name string) error {
 	}
 	return nil
 }
+
+type httpStatusError struct {
+	Path string
+	Code int
+}
+
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("runtime %s returned HTTP %d", e.Path, e.Code)
+}
 func (c *Client) request(ctx context.Context, method, path string, payload any) (*http.Response, error) {
 	var body io.Reader
 	if payload != nil {
@@ -86,16 +96,19 @@ func (c *Client) request(ctx context.Context, method, path string, payload any) 
 	if err != nil {
 		return nil, err
 	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	res, err := c.http.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("Ollama %s: %w", path, err)
+		return nil, fmt.Errorf("runtime %s: %w", path, err)
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		res.Body.Close()
-		return nil, fmt.Errorf("Ollama %s returned HTTP %d", path, res.StatusCode)
+		return nil, &httpStatusError{Path: path, Code: res.StatusCode}
 	}
 	return res, nil
 }

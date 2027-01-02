@@ -15,13 +15,16 @@ type RatedModel struct {
 	Fit hardware.Fit `json:"fit"`
 }
 type Snapshot struct {
-	State           string        `json:"state"`
-	Version         string        `json:"version,omitempty"`
-	Hardware        hardware.Info `json:"hardware"`
-	Installed       []RatedModel  `json:"installed"`
-	Running         []Model       `json:"running"`
-	OfflineVerified bool          `json:"offline_verified"`
-	Operation       Operation     `json:"operation"`
+	Runtime         string         `json:"runtime"`
+	Capabilities    Capabilities   `json:"capabilities"`
+	Catalog         []CatalogModel `json:"catalog"`
+	State           string         `json:"state"`
+	Version         string         `json:"version,omitempty"`
+	Hardware        hardware.Info  `json:"hardware"`
+	Installed       []RatedModel   `json:"installed"`
+	Running         []Model        `json:"running"`
+	OfflineVerified bool           `json:"offline_verified"`
+	Operation       Operation      `json:"operation"`
 }
 type Operation struct {
 	ID       uint64   `json:"id"`
@@ -31,7 +34,7 @@ type Operation struct {
 	Progress Progress `json:"progress"`
 }
 type Service struct {
-	client    *Client
+	client    Adapter
 	allowPull bool
 	mu        sync.Mutex
 	op        Operation
@@ -44,39 +47,33 @@ var ErrBusy = errors.New("runtime operation already active")
 var ErrInvalid = errors.New("invalid runtime operation")
 var ErrPolicy = errors.New("runtime operation disallowed by policy")
 
-func NewService(c *Client, allowPull bool) *Service {
+func NewService(c Adapter, allowPull bool) *Service {
 	return &Service{client: c, allowPull: allowPull, op: Operation{State: "idle"}, probe: hardware.Probe}
 }
 func (s *Service) Operation() Operation { s.mu.Lock(); defer s.mu.Unlock(); return s.op }
 func (s *Service) Snapshot(ctx context.Context) Snapshot {
 	out := Snapshot{State: "unavailable", Installed: []RatedModel{}, Running: []Model{}, Operation: s.Operation(), Hardware: s.probe(ctx)}
-	v, err := s.client.Version(ctx)
-	if err != nil {
-		return out
-	}
-	out.Version = v
-	out.State = "degraded"
-	models, err := s.client.Inventory(ctx, false)
-	if err != nil {
-		return out
-	}
-	for _, m := range models {
+	view := s.client.Inspect(ctx)
+	out.Runtime = view.Runtime
+	out.State = view.State
+	out.Version = view.Version
+	out.Capabilities = view.Capabilities
+	out.Catalog = view.Catalog
+	for _, m := range view.Installed {
 		size := m.Size
-		if m.RemoteHost != "" || m.RemoteModel != "" || validModel(m.Name) != nil {
+		if m.RemoteHost != "" || m.RemoteModel != "" || (view.Runtime == Ollama && validModel(m.Name) != nil) {
 			size = 0
 		}
 		out.Installed = append(out.Installed, RatedModel{m, hardware.Estimate(out.Hardware, size)})
 	}
-	running, err := s.client.Inventory(ctx, true)
-	if err != nil {
-		return out
-	}
-	out.Running = running
-	out.State = "ready"
+	out.Running = view.Running
 	out.Operation = s.Operation()
 	return out
 }
 func (s *Service) Start(action, name string, confirm bool) (Operation, error) {
+	if s.client.Kind() != Ollama {
+		return Operation{}, ErrPolicy
+	}
 	if validModel(name) != nil {
 		return Operation{}, ErrInvalid
 	}
