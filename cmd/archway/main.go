@@ -32,6 +32,7 @@ import (
 
 const usage = `archway <command> [flags]
 
+  mcp                       operator-approved local MCP tools (mcp help)
   knowledge                 local encrypted document workspace (knowledge help)
   runtime                   manage an existing local Ollama runtime (runtime help)
   setup                     create your config, secrets and state folder (safe to re-run)
@@ -65,6 +66,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "mcp":
+		err = mcpCmd(os.Args[2:])
 	case "knowledge":
 		err = knowledgeCmd(os.Args[2:])
 	case "runtime":

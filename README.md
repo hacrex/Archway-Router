@@ -419,3 +419,11 @@ The `knowledge ask` command uses protected gateway routes for single-turn
 source-grounded chat with verified quote ranges, hybrid/lexical retrieval
 and separate cloud consent. Offline labeled lexical evaluation is available. See
 [M3 knowledge workspace](docs/MILESTONE_3.md) for commands and limitations.
+
+## MCP tool intelligence (M4 preview)
+
+`archway mcp help` provides an operator-only local stdio MCP client with
+a reviewed server registry, executable SHA-256 pins, explicit plan approval,
+tool allowlists, bounded one-shot process execution and metadata-only audit.
+Not an OS sandbox; only trusted servers are supported. See
+[M4 MCP tool intelligence](docs/MILESTONE_4.md).
