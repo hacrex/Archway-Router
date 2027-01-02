@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"github.com/example/archway/internal/budget"
 	"github.com/example/archway/internal/config"
 	"github.com/example/archway/internal/discover"
+	"github.com/example/archway/internal/egress"
 	"github.com/example/archway/internal/managed"
 	"github.com/example/archway/internal/router"
 	"github.com/example/archway/internal/store"
@@ -156,13 +158,15 @@ func (s *Server) overview(w http.ResponseWriter, r *http.Request) {
 	var bud map[string]any
 	if s.Budget.Enabled() {
 		d, m := s.Budget.Spend()
-		bud = map[string]any{"daily_usd": s.Budget.Daily, "monthly_usd": s.Budget.Monthly, "spent_day": d, "spent_month": m,
-			"warning_pct": s.Budget.WarningPct, "warning": s.Budget.Warning(), "keys": s.Budget.KeyCaps, "combos": s.Budget.ComboCaps}
+		caps := s.Budget.Caps()
+		bud = map[string]any{"daily_usd": caps.DailyUSD, "monthly_usd": caps.MonthlyUSD, "spent_day": d, "spent_month": m,
+			"strict": s.Router.StrictBudget(), "warning_pct": caps.WarningPct, "warning": s.Budget.Warning(), "keys": caps.Keys, "combos": caps.Combos}
 	}
 	writeJSON(w, map[string]any{
 		"budget": bud, "total": total, "targets": summary, "providers": provs,
 		"series": store.Hourly(recs, time.Now(), 24), "clients": clients,
 		"setup": map[string]any{
+			"network_policy":  s.Router.NetworkPolicy(),
 			"providers_total": len(provs), "providers_with_keys": withKeys,
 			"client_keys": active, "requests_seen": total.Requests > 0, "listen": s.Listen,
 			"combos": s.Router.Combos(),
@@ -209,13 +213,15 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	type view struct {
-		ID       string     `json:"id"`
-		Name     string     `json:"name"`
-		Combos   []string   `json:"allowed_combos"`
-		Created  time.Time  `json:"created"`
-		Revoked  bool       `json:"revoked"`
-		Requests int        `json:"requests_24h"`
-		LastUsed *time.Time `json:"last_used"`
+		ID            string     `json:"id"`
+		Name          string     `json:"name"`
+		Combos        []string   `json:"allowed_combos"`
+		Providers     []string   `json:"allowed_providers,omitempty"`
+		NetworkPolicy string     `json:"network_policy,omitempty"`
+		Created       time.Time  `json:"created"`
+		Revoked       bool       `json:"revoked"`
+		Requests      int        `json:"requests_24h"`
+		LastUsed      *time.Time `json:"last_used"`
 	}
 	usage := map[string]store.KeyUsage{}
 	if all, err := s.Store.Recent(0); err == nil {
@@ -231,7 +237,7 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 	}
 	out := []view{}
 	for _, k := range keys { // hashes never leave the server
-		v := view{ID: k.ID, Name: k.Name, Combos: k.AllowedCombos, Created: k.Created, Revoked: k.Revoked}
+		v := view{ID: k.ID, Name: k.Name, Combos: k.AllowedCombos, Providers: k.AllowedProviders, NetworkPolicy: k.NetworkPolicy, Created: k.Created, Revoked: k.Revoked}
 		if u, ok := usage[k.ID]; ok {
 			v.Requests = u.Requests
 			t := u.Last
@@ -244,14 +250,21 @@ func (s *Server) listKeys(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) createKey(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		Name   string   `json:"name"`
-		Combos []string `json:"allowed_combos"`
+		Name          string   `json:"name"`
+		Combos        []string `json:"allowed_combos"`
+		Providers     []string `json:"allowed_providers"`
+		NetworkPolicy string   `json:"network_policy"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&in); err != nil || strings.TrimSpace(in.Name) == "" {
 		writeErr(w, 400, "name is required")
 		return
 	}
-	token, k, err := s.Keys.Create(strings.TrimSpace(in.Name), in.Combos)
+	scope := auth.Key{AllowedProviders: in.Providers, NetworkPolicy: in.NetworkPolicy}
+	if err := scope.ValidatePolicy(); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	token, k, err := s.Keys.CreateScoped(strings.TrimSpace(in.Name), in.Combos, in.Providers, in.NetworkPolicy)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -270,6 +283,10 @@ func (s *Server) revokeKey(w http.ResponseWriter, r *http.Request) {
 // test sends one short prompt through a combo (or provider/model) so the
 // router can be checked without a client key.
 func (s *Server) test(w http.ResponseWriter, r *http.Request) {
+	if s.Router.StrictBudget() {
+		writeErr(w, 403, "admin test is disabled in strict budget mode; use an authenticated /v1 request")
+		return
+	}
 	var in struct {
 		Model  string `json:"model"`
 		Prompt string `json:"prompt"`
@@ -376,6 +393,10 @@ func (s *Server) upsertCombo(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) discover(w http.ResponseWriter, r *http.Request) {
+	if s.Router.NetworkPolicy() == egress.CloudOnly {
+		writeErr(w, 403, "local discovery disabled by network policy")
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 	writeJSON(w, discover.Detect(ctx, discover.Defaults))
@@ -502,10 +523,18 @@ func (s *Server) models(w http.ResponseWriter, r *http.Request) {
 	name := r.URL.Query().Get("provider")
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	ids, err := s.Router.Models(ctx, name)
+	catalog, err := s.Router.ModelCatalog(ctx, name)
 	if err != nil {
+		if errors.Is(err, egress.ErrDenied) {
+			writeErr(w, 403, "provider network policy denied")
+			return
+		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, map[string]any{"provider": name, "models": ids})
+	ids := make([]string, 0, len(catalog))
+	for _, m := range catalog {
+		ids = append(ids, m.ID)
+	}
+	writeJSON(w, map[string]any{"provider": name, "models": ids, "catalog": catalog})
 }

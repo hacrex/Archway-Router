@@ -8,9 +8,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
+	"github.com/example/archway/internal/egress"
 	"net/http"
-	"sort"
 	"strings"
 )
 
@@ -45,7 +44,7 @@ type OpenAI struct {
 
 func NewOpenAI() *OpenAI {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	return &OpenAI{Client: &http.Client{Transport: tr}} // no overall timeout: streams are long-lived
+	return &OpenAI{Client: &http.Client{Transport: tr, CheckRedirect: sameOriginRedirect}} // no overall timeout: streams are long-lived
 }
 
 func (a *OpenAI) Do(ctx context.Context, r Request) (*http.Response, error) {
@@ -126,7 +125,7 @@ type Anthropic struct {
 
 func NewAnthropic() *Anthropic {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
-	return &Anthropic{Client: &http.Client{Transport: tr}}
+	return &Anthropic{Client: &http.Client{Transport: tr, CheckRedirect: sameOriginRedirect}}
 }
 
 func (a *Anthropic) Do(ctx context.Context, r Request) (*http.Response, error) {
@@ -148,44 +147,35 @@ func (a *Anthropic) Do(ctx context.Context, r Request) (*http.Response, error) {
 // compatibility layer and Ollama). Gemini prefixes ids with "models/", which
 // is stripped because its chat endpoint expects the bare name.
 func (a *OpenAI) Models(ctx context.Context, baseURL, key string) ([]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/models", nil)
+	list, err := a.ListModels(ctx, baseURL, key)
 	if err != nil {
 		return nil, err
 	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
+	ids := make([]string, 0, len(list))
+	for _, m := range list {
+		ids = append(ids, m.ID)
 	}
-	resp, err := a.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, fmt.Errorf("provider returned HTTP %d for /models", resp.StatusCode)
-	}
-	var out struct {
-		Data *[]struct {
-			ID string `json:"id"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&out); err != nil {
-		return nil, fmt.Errorf("provider /models is not OpenAI-style JSON: %w", err)
-	}
-	if out.Data == nil {
-		return nil, fmt.Errorf("provider /models response has no data list")
-	}
-	ids := make([]string, 0, len(*out.Data))
-	for _, d := range *out.Data {
-		if id := strings.TrimPrefix(d.ID, "models/"); id != "" {
-			ids = append(ids, id)
-		}
-		if len(ids) >= 3000 {
-			break
-		}
-	}
-	sort.Strings(ids)
 	return ids, nil
+}
+
+// sameOriginRedirect permits normal path redirects but prevents forwarding
+// prompt bodies or provider credentials to a different origin.
+type noRedirectKey struct{}
+
+func NoRedirects(ctx context.Context) context.Context {
+	return context.WithValue(ctx, noRedirectKey{}, true)
+}
+func sameOriginRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > 0 && via[0].Context().Value(noRedirectKey{}) == true {
+		return fmt.Errorf("redirect refused in strict budget mode")
+	}
+	if len(via) >= 10 {
+		return fmt.Errorf("too many upstream redirects")
+	}
+	if len(via) > 0 && (req.URL.Scheme != via[0].URL.Scheme || !strings.EqualFold(req.URL.Host, via[0].URL.Host)) {
+		return fmt.Errorf("cross-origin upstream redirect refused")
+	}
+	return nil
 }
 
 // NewAdapter creates an adapter for the given provider type.
@@ -197,5 +187,21 @@ func NewAdapter(kind Kind) Adapter {
 		return NewGemini()
 	default:
 		return NewOpenAI()
+	}
+}
+
+// NewProtectedAdapter is bound to an explicitly classified endpoint.
+func NewProtectedAdapter(kind Kind, execution, base string) (Adapter, error) {
+	client, err := egress.Client(execution, base)
+	if err != nil {
+		return nil, err
+	}
+	switch kind {
+	case KindAnthropic:
+		return &Anthropic{Client: client}, nil
+	case KindGemini:
+		return &Gemini{Client: client}, nil
+	default:
+		return &OpenAI{Client: client}, nil
 	}
 }

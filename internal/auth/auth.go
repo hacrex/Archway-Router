@@ -5,9 +5,12 @@ package auth
 import (
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"github.com/example/archway/internal/egress"
+	"github.com/example/archway/internal/filelock"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,12 +20,14 @@ import (
 )
 
 type Key struct {
-	ID            string    `json:"id"`
-	Name          string    `json:"name"`
-	Hash          string    `json:"hash"`
-	AllowedCombos []string  `json:"allowed_combos,omitempty"` // empty = all
-	Created       time.Time `json:"created"`
-	Revoked       bool      `json:"revoked"`
+	ID               string    `json:"id"`
+	Name             string    `json:"name"`
+	Hash             string    `json:"hash"`
+	NetworkPolicy    string    `json:"network_policy,omitempty"`
+	AllowedProviders []string  `json:"allowed_providers,omitempty"`
+	AllowedCombos    []string  `json:"allowed_combos,omitempty"` // empty = all
+	Created          time.Time `json:"created"`
+	Revoked          bool      `json:"revoked"`
 }
 
 func (k *Key) Allows(combo string) bool {
@@ -35,6 +40,29 @@ func (k *Key) Allows(combo string) bool {
 		}
 	}
 	return false
+}
+
+func (k *Key) AllowsProvider(name string) bool {
+	if k == nil || len(k.AllowedProviders) == 0 {
+		return true
+	}
+	for _, p := range k.AllowedProviders {
+		if p == name {
+			return true
+		}
+	}
+	return false
+}
+func (k *Key) ValidatePolicy() error {
+	if !egress.Valid(k.NetworkPolicy) {
+		return errors.New("invalid client network policy")
+	}
+	for _, p := range k.AllowedProviders {
+		if p == "" || strings.ContainsAny(p, "/\r\n") {
+			return errors.New("invalid allowed provider")
+		}
+	}
+	return nil
 }
 
 type Keys struct {
@@ -87,6 +115,11 @@ func (k *Keys) reload(force bool) error {
 	if err := json.Unmarshal(b, &keys); err != nil {
 		return err
 	}
+	for _, key := range keys {
+		if err := key.ValidatePolicy(); err != nil {
+			return err
+		}
+	}
 	k.keys, k.mtime = keys, st.ModTime()
 	return nil
 }
@@ -96,11 +129,26 @@ func (k *Keys) save() error {
 	if err != nil {
 		return err
 	}
-	tmp := k.path + ".tmp"
-	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+	f, err := os.CreateTemp(filepath.Dir(k.path), ".client-keys-*")
+	if err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, k.path); err != nil {
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if _, err = f.Write(b); err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if err = os.Rename(tmp, k.path); err != nil {
+		return err
+	}
+	if err = filelock.SyncDirectory(filepath.Dir(k.path)); err != nil {
 		return err
 	}
 	st, err := os.Stat(k.path)
@@ -112,13 +160,25 @@ func (k *Keys) save() error {
 
 // Create returns the plaintext token exactly once; only its hash is stored.
 func (k *Keys) Create(name string, allowed []string) (string, Key, error) {
+	return k.CreateScoped(name, allowed, nil, "")
+}
+
+func (k *Keys) CreateScoped(name string, allowed, providers []string, mode string) (string, Key, error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	lock, err := filelock.Acquire(k.path+".lock", 5*time.Second)
+	if err != nil {
+		return "", Key{}, err
+	}
+	defer lock.Close()
 	if err := k.reload(true); err != nil {
 		return "", Key{}, err
 	}
 	token := "lr-" + randHex(24)
-	key := Key{ID: randHex(4), Name: name, Hash: hash(token), AllowedCombos: allowed, Created: time.Now().UTC()}
+	key := Key{ID: randHex(4), Name: name, Hash: hash(token), AllowedCombos: allowed, AllowedProviders: providers, NetworkPolicy: mode, Created: time.Now().UTC()}
+	if err := key.ValidatePolicy(); err != nil {
+		return "", Key{}, err
+	}
 	k.keys = append(k.keys, key)
 	return token, key, k.save()
 }
@@ -135,6 +195,11 @@ func (k *Keys) List() ([]Key, error) {
 func (k *Keys) Revoke(id string) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	lock, err := filelock.Acquire(k.path+".lock", 5*time.Second)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	if err := k.reload(true); err != nil {
 		return err
 	}
@@ -153,10 +218,13 @@ func (k *Keys) Authenticate(token string) (*Key, bool) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	_ = k.reload(false)
+	// A malformed or unreadable key file must not keep revoked credentials valid.
+	if err := k.reload(true); err != nil {
+		return nil, false
+	}
 	h := hash(token)
 	for i := range k.keys {
-		if k.keys[i].Hash == h && !k.keys[i].Revoked {
+		if subtle.ConstantTimeCompare([]byte(k.keys[i].Hash), []byte(h)) == 1 && !k.keys[i].Revoked {
 			c := k.keys[i]
 			return &c, true
 		}

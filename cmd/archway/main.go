@@ -41,8 +41,11 @@ const usage = `archway <command> [flags]
   check                     validate the config and show provider key counts
   keygen                    print a new ARCHWAY_MASTER_KEY (encrypts provider keys stored by the UI)
   ping [-combo NAME]        send one tiny request to every target and report what works
+  ledger pending            list unresolved strict budget reservations (gateway stopped)
+  ledger reconcile -id ID -actual-usd AMOUNT
+                            settle using verified billing (gateway stopped)
   stats [-since 24h]        requests, errors, tokens, cost per target, and quota use today
-  keys create -name NAME    create a client key (printed once) [-combos a,b]
+  keys create -name NAME    create a client key (printed once) [-combos a,b] [-providers p,q] [-network-policy local_only|cloud_only|hybrid]
   keys list                 list client keys
   keys revoke ID            revoke a client key
 
@@ -79,6 +82,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "Keep this value safe and out of config files. Losing it makes stored provider keys unreadable.")
 	case "ping":
 		err = ping(os.Args[2:])
+	case "ledger":
+		err = budgetLedger(os.Args[2:])
 	case "stats":
 		err = stats(os.Args[2:])
 	case "keys":
@@ -143,6 +148,11 @@ func serve(args []string) error {
 	if list, _ := ks.List(); len(list) == 0 {
 		log.Warn("no client keys yet: every request will be rejected. Run: archway keys create -name hermes")
 	}
+	lock, err := budget.LockDirectory(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	st, err := store.OpenJSONL(cfg.DataDir)
 	if err != nil {
 		return err
@@ -171,6 +181,19 @@ func serve(args []string) error {
 	seedQuota(rt, st, log)
 	guard := &budget.Guard{Store: st, Daily: cfg.Budget.DailyUSD, Monthly: cfg.Budget.MonthlyUSD,
 		KeyCaps: cfg.Budget.Keys, ComboCaps: cfg.Budget.Combos, WarningPct: cfg.Budget.WarningPct}
+	if cfg.StrictBudget {
+		records, err := st.StrictRecent()
+		if err != nil {
+			return err
+		}
+		ledger, err := budget.OpenLedger(cfg.DataDir, records)
+		if err != nil {
+			return err
+		}
+		defer ledger.Close()
+		guard.Ledger = ledger
+		log.Info("strict budget ledger enabled")
+	}
 	mgr.AttachBudget(guard)
 	if guard.Enabled() {
 		log.Info("budget caps on", "daily_usd", guard.Daily, "monthly_usd", guard.Monthly,
@@ -271,6 +294,8 @@ func keys(args []string) error {
 	fs := flag.NewFlagSet("keys "+sub, flag.ExitOnError)
 	name := fs.String("name", "", "key name (create)")
 	combos := fs.String("combos", "", "comma-separated allowed combos (create); empty = all")
+	providers := fs.String("providers", "", "comma-separated allowed providers (create); empty = all")
+	mode := fs.String("network-policy", "", "client network policy (create)")
 	cfg, err := loadCfg(fs, rest)
 	if err != nil {
 		return err
@@ -288,7 +313,11 @@ func keys(args []string) error {
 		if *combos != "" {
 			allowed = strings.Split(*combos, ",")
 		}
-		token, k, err := ks.Create(*name, allowed)
+		var allowedP []string
+		if *providers != "" {
+			allowedP = strings.Split(*providers, ",")
+		}
+		token, k, err := ks.CreateScoped(*name, allowed, allowedP, *mode)
 		if err != nil {
 			return err
 		}
@@ -299,7 +328,7 @@ func keys(args []string) error {
 			return err
 		}
 		for _, k := range list {
-			fmt.Printf("%s  %-16s revoked=%v combos=%v created=%s\n", k.ID, k.Name, k.Revoked, k.AllowedCombos, k.Created.Format(time.RFC3339))
+			fmt.Printf("%s  %-16s revoked=%v combos=%v providers=%v network_policy=%s created=%s\n", k.ID, k.Name, k.Revoked, k.AllowedCombos, k.AllowedProviders, k.NetworkPolicy, k.Created.Format(time.RFC3339))
 		}
 	case "revoke":
 		if fs.NArg() != 1 {
@@ -408,6 +437,9 @@ func ping(args []string) error {
 		return err
 	}
 	cfg := mgr.Effective()
+	if cfg.StrictBudget {
+		return errors.New("ping is disabled in strict budget mode; use an authenticated /v1 request instead")
+	}
 	rt := router.New(cfg, router.Options{})
 	seen := map[string]bool{}
 	fails := 0

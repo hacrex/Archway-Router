@@ -1,0 +1,47 @@
+# Milestone 0 — Gateway stabilization
+
+Base: dfa23b357cfd686aef956263d278a36693bc6391. This first tranche preserves the Go module, CLI, config structure, existing public endpoints and dependencies.
+
+## First tranche
+
+- Baseline: existing all-package Go race suite on Linux (Go 1.24.13).
+- Bound blocked response reads with optional response_idle_timeout_sec (default 120s); retain first-byte deadline and never splice streams after dispatch. Cancel rejected upstream responses before closing rather than waiting for error-body drain; cancel production retry backoff with the request context. Record broken reads against provider health (not client cancellation).
+- Synchronize quota limit reads and budget cap snapshots, including the admin view; retain existing budget accounting semantics for compatibility.
+- Re-read client key files and reject authentication on read/parse errors. Validate absolute provider URLs and refuse cross-origin upstream redirects (including redirect replay of POST bodies). Explicit loopback HTTP providers remain supported.
+- Account for embeddings usage, cost, and bytes. Native Gemini now combines text parts and usage metadata, translates leading system instructions, skips incompatible requests before contacting the provider; native streaming, structured outputs, and tool calls are not implemented. Gemini-only unsupported requests still follow the existing all-targets-failed API path.
+- Resolve token trim limits through aliases and preserve target metadata in auto combos.
+- Regression tests cover stalled responses and error bodies, reload races, redirects, malformed keys and URLs, usage and adapter capabilities.
+
+## Compatibility notes
+
+The newly bounded idle wait affects intentionally idle streams; set response_idle_timeout_sec to a suitable positive duration for slow models. Cross-origin redirects, embedded credentials/query/fragment in provider base URLs, and malformed key files are intentionally refused. A configured provider is still trusted by this gateway; the redirect guard is not comprehensive SSRF or DNS rebinding protection. A localhost inference server can still proxy to cloud. These changes do NOT certify strict private execution.
+
+## Second tranche — B03 strict budget ledger
+
+- Implemented opt-in durable per-attempt reservations and pricing states, global/key/combo caps, restart recovery, conservative usage settlement and offline reconciliation. Existing configs default to legacy accounting. See [Strict budgeting](STRICT_BUDGET.md) for assumptions and operational limits.
+- Added concurrency, retry, recovery, missing-usage, corruption, lock, and endpoint regression tests.
+
+## Third tranche — B04 provider capability engine
+
+- Added model capability profiles, explicit known/unknown policy, pre-dispatch request feature filtering, authenticated client capability metadata, and enriched admin discovery across OpenAI-compatible, native Anthropic and native Gemini providers.
+- Native Gemini plain-text generation and conservative usage handling improved. Unsupported translations now surface a capability error when no compatible target exists. See [Model capabilities](MODEL_CAPABILITIES.md).
+
+## Fourth tranche — B05 and B06
+
+- Opt-in local-only, cloud-only and hybrid provider policy, scoped client keys, DNS/IP-pinned HTTP transport, credential lifecycle hardening and privacy-sensitive metadata logging. See [Network policy](NETWORK_POLICY.md).
+- Reviewed Go runtime/license inventory, SPDX per-platform binary SBOMs, archive verification, immutable workflow action refs, vulnerability gate and release/OCI provenance workflow. See [License and provenance](LICENSE_AND_PROVENANCE.md).
+
+## Toolchain security remediation
+
+- CI run 53185936556 failed on 30 reachable Go standard-library vulnerabilities. Upgrade build, CI and container compiler to Go 1.26.12 (security release 2026-12-08), retaining the Go 1.24 module language baseline. Official Linux toolchain checksum verified; all previously reviewed notice hashes and six target dependency graphs remain valid. The license gate now also enforces the reviewed compiler version.
+- Hosted CI and vulnerability scan must pass before merging.
+
+## Remaining Milestone 0 gates
+
+- B01: extend baseline into explicit golden fixtures for every API, CLI and Docker invocation.
+- B02: complete stream terminal-event validation and health semantics (first byte versus complete); explicit absolute request deadlines; additional fault and race tests.
+- B03 follow-up: provider tariff/ceiling certification, journal retention/compaction, billing reconciliation automation and cross-platform runtime CI. Legacy JSONL accounting remains NOT a hard concurrent spending limit.
+- B04 follow-up: live provider integration tests, automatic model capability verification, exact input/modality token accounting and full native Gemini streaming/multimodal/tool parity. Core registry and explicit unsupported-capability path are implemented.
+- B05 follow-up: actual offline runtime validation, OS/firewall isolation, OS keychain, broader secret detection and audit tamper protection. Core provider transport and multi-process key writer protections are implemented.
+- B06 follow-up: hosted vulnerability and cross-platform CI results, Docker image SBOM/attestation validation and supported Go toolchain review. Core dependency/license/SBOM/release gate implemented.
+- Windows/macOS CI and existing release workflows must remain green. No desktop dependencies or GUI work in this tranche.

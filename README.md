@@ -125,7 +125,8 @@ Content-Security-Policy, and every call needs the token.
 - **Attempt trail.** On the Requests page, Details shows every target tried for a request and why it moved on (for example `flaky/m: key 1 rate limited (429)` then `solid/m: ok`).
 - **Honest provider status.** untested, healthy, degraded, rate limited, circuit open or probing, with the last error and last success. A provider nobody has called is "untested", not "healthy".
 - **Client errors are separate.** A wrong model name or a bad request is counted as a client error and is left out of the success rate.
-- **Model discovery.** The combo editor lists models from the provider's own `/models` endpoint, warns when a name is not in the list, and has a Test button per target so you can try it before saving.
+- **Privacy controls.** Opt-in protected local-only, cloud-only and hybrid routing, scoped client keys and bounded provider transport. See [network policy](docs/NETWORK_POLICY.md).
+- **Model discovery.** The combo editor lists advertised models from OpenAI-compatible, native Anthropic and native Gemini endpoints, warns when a name is not in the list, and has a Test button per target (disabled in strict budget mode). See [model capabilities](docs/MODEL_CAPABILITIES.md) for optional capability-aware routing and the authenticated catalog APIs.
 - **Duplicate.** config.json providers and combos can be copied into the UI as `<name>-copy` and edited there. Keys are never copied.
 - **Trends and filters.** 24 hour request chart, traffic per client key, last used per key, and Requests filters by result, client key and model.
 - **Phones and accessibility.** Tables turn into cards on narrow screens, skip link, current page marked, focus moves to the content on navigation. Auto refresh does not redraw unchanged content and pauses while you type.
@@ -197,7 +198,9 @@ The full feature plan against Free Claude Code, OmniRoute, VansRouter and Manife
 "budget": { "daily_usd": 5, "monthly_usd": 50 }
 ```
 
-Spend comes from the request log and your `pricing` table, so only priced targets count and free tiers cost nothing. Once a cap is reached, paid targets are skipped and a free (unpriced) target serves if one exists; otherwise requests get HTTP 402 `budget_exceeded` until 00:00 UTC (daily) or the 1st (monthly). The Overview page shows spend against each cap.
+By default (legacy budget mode), spend comes from the request log and your `pricing` table, so only priced targets count and free tiers cost nothing. Once a cap is reached, paid targets are skipped and a free (unpriced) target serves if one exists; otherwise requests get HTTP 402 `budget_exceeded` until 00:00 UTC (daily) or the 1st (monthly). The Overview page shows spend against each cap.
+
+For opt-in durable per-attempt reservations, explicit free/paid/unknown pricing, and crash recovery, see [Strict budgeting](docs/STRICT_BUDGET.md). Legacy budgets are not hard concurrent spending limits.
 
 You can also set caps per client key and per combo (`budget.keys` and `budget.combos` in config.json, or on the admin UI), each with its own daily and monthly limit. `warning_pct` (default 80) shows a warning banner on the Overview once a cap is that far spent.
 

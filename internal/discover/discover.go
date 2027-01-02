@@ -5,7 +5,10 @@ package discover
 import (
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -32,11 +35,22 @@ func Detect(ctx context.Context, probes []Probe) []Found {
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	out := []Found{}
-	client := &http.Client{Timeout: 900 * time.Millisecond}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.Proxy = nil
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 900 * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	for _, p := range probes {
 		wg.Add(1)
 		go func(p Probe) {
 			defer wg.Done()
+			u, err := url.Parse(p.BaseURL)
+			if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" || (u.Scheme != "http" && u.Scheme != "https") {
+				return
+			}
+			ip := net.ParseIP(u.Hostname())
+			if ip == nil || !ip.IsLoopback() {
+				return
+			}
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(p.BaseURL, "/")+"/models", nil)
 			if err != nil {
 				return
@@ -54,12 +68,21 @@ func Detect(ctx context.Context, probes []Probe) []Found {
 					ID string `json:"id"`
 				} `json:"data"`
 			}
-			if json.NewDecoder(resp.Body).Decode(&body) != nil || body.Data == nil {
+			raw, err := io.ReadAll(io.LimitReader(resp.Body, (8<<20)+1))
+			if err != nil || len(raw) > 8<<20 || json.Unmarshal(raw, &body) != nil || body.Data == nil {
 				return
 			}
 			f := Found{Name: p.Name, BaseURL: p.BaseURL, Models: []string{}}
+			seen := map[string]bool{}
 			for _, m := range body.Data {
+				if m.ID == "" || seen[m.ID] {
+					continue
+				}
+				seen[m.ID] = true
 				f.Models = append(f.Models, m.ID)
+				if len(f.Models) >= 3000 {
+					break
+				}
 			}
 			sort.Strings(f.Models)
 			mu.Lock()

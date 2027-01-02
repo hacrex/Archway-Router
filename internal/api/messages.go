@@ -11,6 +11,8 @@ import (
 	"github.com/example/archway/internal/adapter"
 	"github.com/example/archway/internal/anthropic"
 	"github.com/example/archway/internal/auth"
+	"github.com/example/archway/internal/budget"
+	"github.com/example/archway/internal/egress"
 	"github.com/example/archway/internal/router"
 	"github.com/example/archway/internal/store"
 )
@@ -66,9 +68,15 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	}
 
 	rec := store.Record{TS: start.UTC(), KeyID: k.ID, Combo: req.Model, Stream: req.Stream}
-	rec.BodyID = s.logBody(k.ID, req.Model, raw)
+	rec.BodyID = s.logBody(k, req.Model, raw)
 	defer func() {
 		rec.LatencyMS = time.Since(start).Milliseconds()
+		if s.Router.Protected(k) && rec.Err != "" {
+			rec.Err = http.StatusText(rec.Status)
+			if rec.Status/100 == 2 {
+				rec.Err = "protected upstream stream interrupted"
+			}
+		}
 		if err := s.Store.LogRequest(rec); err != nil {
 			s.Log.Error("request log write failed", "err", err)
 		}
@@ -84,10 +92,18 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	if msg := s.budgetWarning(); msg != "" {
 		w.Header().Set("X-Archway-Budget-Warning", msg)
 	}
-	out, err := s.Router.DispatchPayload(r.Context(), req.Model, pl)
+	out, err := s.dispatch(r.Context(), k, req.Model, pl, &rec)
 	if err != nil {
 		var af *router.AllFailedError
 		switch {
+		case errors.Is(err, budget.ErrDenied):
+			rec.Status = http.StatusPaymentRequired
+		case errors.Is(err, budget.ErrLedger):
+			rec.Status = http.StatusServiceUnavailable
+		case errors.Is(err, egress.ErrDenied):
+			rec.Status = http.StatusForbidden
+		case errors.Is(err, router.ErrCapability):
+			rec.Status = http.StatusBadRequest
 		case errors.Is(err, router.ErrNoCombo):
 			rec.Status = http.StatusNotFound
 		case errors.Is(err, context.Canceled):
@@ -109,6 +125,10 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	defer out.Resp.Body.Close()
 	rec.Target = out.Target.String()
 	rec.Status = out.Resp.StatusCode
+	if out.Reservation != nil {
+		rec.CostUSD = out.Reservation.ReservedUSD()
+		rec.UsageConfidence = "reserved"
+	}
 	if len(out.Trail) > 1 {
 		rec.Trail = out.Trail
 	}
@@ -129,8 +149,14 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 	// blocks, tool calls and usage.
 	native := s.Router.TargetKind(out.Target) == adapter.KindAnthropic
 
+	complete := true
 	if !req.Stream {
-		body, err := io.ReadAll(io.LimitReader(src, 16<<20))
+		body, err := io.ReadAll(io.LimitReader(src, (16<<20)+1))
+		if len(body) > 16<<20 {
+			rec.Status, rec.Err = http.StatusBadGateway, "upstream response too large"
+			writeAnthropicErr(w, rec.Status, rec.Err)
+			return
+		}
 		if err != nil {
 			rec.Status, rec.Err = http.StatusBadGateway, err.Error()
 			writeAnthropicErr(w, rec.Status, "upstream read failed")
@@ -145,7 +171,8 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
-		n, _ := w.Write(conv)
+		n, werr := w.Write(conv)
+		complete = werr == nil
 		rec.Bytes = int64(n)
 	} else {
 		h := w.Header()
@@ -156,6 +183,9 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 		if native {
 			n, cerr := copyFlush(w, src)
 			rec.Bytes = n
+			if cerr != nil {
+				complete = false
+			}
 			if cerr != nil && r.Context().Err() == nil {
 				rec.Err = "stream interrupted: " + cerr.Error()
 			}
@@ -167,15 +197,16 @@ func (s *Server) messages(w http.ResponseWriter, r *http.Request, k *auth.Key) {
 					f.Flush()
 				}
 			}, req.Model)
-			if err := sc.Run(src); err != nil && r.Context().Err() == nil {
-				rec.Err = "stream interrupted: " + err.Error()
+			if err := sc.Run(src); err != nil {
+				complete = false
+				if r.Context().Err() == nil {
+					rec.Err = "stream interrupted: " + err.Error()
+				}
 			}
 			rec.Bytes = cw.n
 		}
 	}
-	rec.TokensIn, rec.TokensOut = tap.Result()
-	rec.CostUSD = s.Router.Cost(out.Target, rec.TokensIn, rec.TokensOut)
-	s.Router.AddTokens(out.Target.Provider, rec.TokensIn+rec.TokensOut)
+	s.account(out, tap, &rec, complete && r.Context().Err() == nil, false)
 }
 
 // countTokens gives Claude Code the rough number it asks for. It is an

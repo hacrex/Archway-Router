@@ -189,12 +189,12 @@ func (s *BodyStore) Retain(maxDays int) error {
 func RedactKeys(b []byte) []byte {
 	var v any
 	if err := json.Unmarshal(b, &v); err != nil {
-		return b
+		return nil
 	}
 	return marshalJSON(redactValue(v))
 }
 
-var secretKeyRe = regexp.MustCompile(`(?i)(api.?key|authorization|secret|token|password|passwd)`)
+var secretKeyRe = regexp.MustCompile(`(?i)(api.?key|authorization|secret|token|password|passwd|cookie|credential|private.?key)`)
 
 func redactValue(v any) any {
 	switch x := v.(type) {

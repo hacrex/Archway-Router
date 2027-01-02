@@ -387,6 +387,7 @@ pages.providers = async () => {
     preset: h("select", { id: "fpreset" }, h("option", { value: "" }, "Choose a preset..."), cfg.presets.map((p) => h("option", { value: p.id }, p.label))),
     name: h("input", { id: "fname", placeholder: "groq", maxlength: "40", autocomplete: "off" }),
     url: h("input", { id: "furl", placeholder: "https://api.example.com/v1", autocomplete: "off" }),
+    execution: h("select", { id: "fexecution" }, ["unknown","local","cloud"].map((v) => h("option", {value:v}, v))),
     keys: h("textarea", { id: "fkeys", placeholder: cur && cur.key_hints.length ? "Leave blank to keep " + cur.key_hints.length + " stored key(s). One new key per line replaces them." : "One API key per line. Key 1 is used first, the next one when it is rate limited.", spellcheck: "false", autocomplete: "off" }),
     clear: h("input", { id: "fclear", type: "checkbox" }),
     rpm: h("input", { id: "frpm", type: "number", min: "0", value: "0" }),
@@ -395,24 +396,24 @@ pages.providers = async () => {
     dtok: h("input", { id: "fdtok", type: "number", min: "0", value: "0" }),
   };
   if (cur) {
-    f.name.value = cur.name; f.name.setAttribute("readonly", ""); f.url.value = cur.base_url;
+    f.name.value = cur.name; f.name.setAttribute("readonly", ""); f.url.value = cur.base_url; f.execution.value = cur.execution || "unknown";
     f.rpm.value = cur.rpm; f.conc.value = cur.max_concurrent; f.dreq.value = cur.daily_requests; f.dtok.value = cur.daily_tokens;
   }
   if (dup) {
-    f.name.value = dup.fresh ? dup.name : dup.name + "-copy"; f.url.value = dup.base_url;
+    f.name.value = dup.fresh ? dup.name : dup.name + "-copy"; f.url.value = dup.base_url; f.execution.value = dup.execution || "unknown";
     f.rpm.value = dup.rpm; f.conc.value = dup.max_concurrent; f.dreq.value = dup.daily_requests; f.dtok.value = dup.daily_tokens;
   }
   f.preset.addEventListener("change", () => {
     const p = cfg.presets.find((x) => x.id === f.preset.value);
     if (!p) return;
     if (!cur) f.name.value = p.name;
-    f.url.value = p.base_url;
+    f.url.value = p.base_url; f.execution.value = "unknown";
   });
   const save = async (e) => {
     e.preventDefault();
     try {
       await api("providers", { method: "POST", body: {
-        name: f.name.value.trim(), base_url: f.url.value.trim(), keys: f.keys.value.split("\n").map((x) => x.trim()).filter(Boolean),
+        name: f.name.value.trim(), base_url: f.url.value.trim(), execution: f.execution.value, keys: f.keys.value.split("\n").map((x) => x.trim()).filter(Boolean),
         clear_keys: f.clear.checked, rpm: num(f.rpm), max_concurrent: num(f.conc), daily_requests: num(f.dreq), daily_tokens: num(f.dtok) } });
       toast(cur ? "Provider updated" : "Provider added");
       editingProvider = null; providerDraft = null;
@@ -428,7 +429,7 @@ pages.providers = async () => {
       detectOut.replaceChildren(card("Local servers",
         found.length ? found.map((d) => h("div", { class: "row" },
           h("strong", {}, d.name), h("span", { class: "muted mono" }, d.base_url), h("span", { class: "muted sub" }, plural(d.models.length, "model")),
-          h("button", { class: "btn small", type: "button", onclick: () => { editingProvider = null; providerDraft = { name: d.name, base_url: d.base_url, rpm: 0, max_concurrent: 0, daily_requests: 0, daily_tokens: 0, fresh: true }; focusAfter = "pform"; route(); } }, "Add")))
+          h("button", { class: "btn small", type: "button", onclick: () => { editingProvider = null; providerDraft = { name: d.name, base_url: d.base_url, execution: "local", rpm: 0, max_concurrent: 0, daily_requests: 0, daily_tokens: 0, fresh: true }; focusAfter = "pform"; route(); } }, "Add")))
           : h("p", { class: "muted" }, "Nothing new found. Checked Ollama (11434), LM Studio (1234) and llama.cpp (8080) on this computer.")));
     } catch (e) { toast(e.message, "err"); }
   }) }, "Detect local servers");
@@ -462,6 +463,7 @@ pages.providers = async () => {
       !cur && !dup && [h("label", { for: "fpreset" }, "Preset"), f.preset],
       h("label", { for: "fname" }, "Name"), f.name,
       h("label", { for: "furl" }, "Base URL"), f.url,
+      h("label", { for: "fexecution" }, "Execution classification"), f.execution,
       h("label", { for: "fkeys" }, "API keys (stored encrypted)"), f.keys,
       cur && cur.key_hints.length > 0 && h("label", { class: "check" }, f.clear, " Remove all stored keys"),
       h("div", { class: "grid four" },
@@ -648,10 +650,12 @@ pages.keys = async () => {
   const reveal = h("div");
   const name = h("input", { id: "kname", placeholder: "hermes", maxlength: "60" });
   const sel = h("select", { id: "kcombo" }, h("option", { value: "" }, "All combos"), combos.map((c) => h("option", { value: c.name }, c.name)));
+  const policy = h("select", {id:"kpolicy"}, [["","Inherit"],["local_only","Local only"],["cloud_only","Cloud only"],["hybrid","Protected hybrid"]].map(([v,l]) => h("option",{value:v},l)));
+  const providers = h("input", {id:"kproviders",placeholder:"Comma-separated provider names; empty = all"});
   const create = async (e) => {
     e.preventDefault();
     try {
-      const r = await api("keys", { method: "POST", body: { name: name.value, allowed_combos: sel.value ? [sel.value] : [] } });
+      const r = await api("keys", { method: "POST", body: { name: name.value, allowed_combos: sel.value ? [sel.value] : [], network_policy:policy.value, allowed_providers:providers.value.split(",").map((v)=>v.trim()).filter(Boolean) } });
       reveal.replaceChildren(h("div", { class: "card pad reveal" }, h("strong", {}, "Copy this key now. It is shown only once."),
         h("pre", { class: "snippet" }, r.key),
         h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: () => copy(r.key) }, "Copy key"))));
@@ -667,6 +671,7 @@ pages.keys = async () => {
       { label: "Name", render: (k) => k.name },
       { label: "ID", render: (k) => h("span", { class: "mono" }, k.id) },
       { label: "Access", render: (k) => (k.allowed_combos && k.allowed_combos.length) ? k.allowed_combos.join(", ") : "all combos" },
+      { label: "Network", render: (k) => (k.network_policy || "inherit") + (k.allowed_providers && k.allowed_providers.length ? " / " + k.allowed_providers.join(", ") : "") },
       { label: "Created", render: (k) => ago(k.created) },
       { label: "Last used", render: (k) => k.last_used ? ago(k.last_used) : "never" },
       { label: "Requests 24h", num: 1, render: (k) => fmt(k.requests_24h) },
@@ -681,6 +686,7 @@ pages.keys = async () => {
   return h("div", { class: "stack" }, head("Client keys", "Clients such as Hermes or Claude Code use these to call the router. Only hashes are stored."),
     h("form", { class: "card pad", onsubmit: create }, h("h2", {}, "New key"),
       h("label", { for: "kname" }, "Name"), name, h("label", { for: "kcombo" }, "Allowed combos"), sel,
+      h("label", { for: "kpolicy" }, "Network policy"), policy, h("label", { for: "kproviders" }, "Allowed providers"), providers,
       h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, "Create key"))),
     reveal, h("div", { class: "card pad" }, listBox));
 };

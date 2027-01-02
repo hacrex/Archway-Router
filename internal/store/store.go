@@ -5,6 +5,7 @@ package store
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -13,18 +14,22 @@ import (
 
 // Record is one request log line. It never contains headers, keys or bodies.
 type Record struct {
-	TS        time.Time `json:"ts"`
-	KeyID     string    `json:"client_key_id"`
-	Combo     string    `json:"combo"`
-	Target    string    `json:"target,omitempty"`
-	Status    int       `json:"status"`
-	LatencyMS int64     `json:"latency_ms"`
-	Stream    bool      `json:"stream"`
-	Bytes     int64     `json:"bytes"`
-	TokensIn  int64     `json:"tokens_in"`
-	TokensOut int64     `json:"tokens_out"`
-	CostUSD   float64   `json:"cost_usd"`
-	Err       string    `json:"err,omitempty"`
+	TS              time.Time `json:"ts"`
+	KeyID           string    `json:"client_key_id"`
+	Combo           string    `json:"combo"`
+	Target          string    `json:"target,omitempty"`
+	Status          int       `json:"status"`
+	LatencyMS       int64     `json:"latency_ms"`
+	Stream          bool      `json:"stream"`
+	Bytes           int64     `json:"bytes"`
+	TokensIn        int64     `json:"tokens_in"`
+	TokensOut       int64     `json:"tokens_out"`
+	CostUSD         float64   `json:"cost_usd"`
+	NetworkPolicy   string    `json:"network_policy,omitempty"`
+	PolicyDenied    bool      `json:"policy_denied,omitempty"`
+	LedgerManaged   bool      `json:"ledger_managed,omitempty"`
+	UsageConfidence string    `json:"usage_confidence,omitempty"`
+	Err             string    `json:"err,omitempty"`
 	// Trail is set when more than one target was considered, e.g.
 	// ["groq/m: upstream 500", "deepseek/m: ok"].
 	Trail []string `json:"trail,omitempty"`
@@ -84,7 +89,12 @@ func (s *JSONL) Since(t time.Time) ([]Record, error) {
 	return out, nil
 }
 
-func (s *JSONL) Recent(n int) ([]Record, error) {
+func (s *JSONL) Recent(n int) ([]Record, error) { return s.recent(n, false) }
+
+// StrictRecent is used for legacy budget migration; corrupt history must not
+// silently disappear from the enforcement view.
+func (s *JSONL) StrictRecent() ([]Record, error) { return s.recent(0, true) }
+func (s *JSONL) recent(n int, strict bool) ([]Record, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	f, err := os.Open(s.path)
@@ -98,7 +108,12 @@ func (s *JSONL) Recent(n int) ([]Record, error) {
 	for sc.Scan() {
 		var r Record
 		if json.Unmarshal(sc.Bytes(), &r) == nil {
+			if strict && r.TS.IsZero() {
+				return nil, fmt.Errorf("legacy request record missing timestamp")
+			}
 			all = append(all, r)
+		} else if strict {
+			return nil, fmt.Errorf("invalid legacy request record")
 		}
 	}
 	if n > 0 && len(all) > n {

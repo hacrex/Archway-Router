@@ -5,7 +5,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"github.com/example/archway/internal/egress"
+	"math"
 	"net"
+	"net/url"
 	"os"
 	"path"
 	"strings"
@@ -30,7 +33,8 @@ func (t Target) String() string { return t.Provider + "/" + t.Model }
 
 type Provider struct {
 	Name          string   `json:"name"`
-	Type          string   `json:"type"` // openai, anthropic or gemini
+	Execution     string   `json:"execution,omitempty"` // operator-declared local, cloud, or unknown
+	Type          string   `json:"type"`                // openai, anthropic or gemini
 	BaseURL       string   `json:"base_url"`
 	KeyEnvs       []string `json:"key_envs"` // env var names, tried in order (key 1, key 2, ...)
 	RPM           int      `json:"rpm"`      // 0 = unlimited
@@ -44,9 +48,35 @@ type Provider struct {
 
 // Price is USD per million tokens.
 type Price struct {
-	In  float64 `json:"in"`
-	Out float64 `json:"out"`
+	In              float64 `json:"in"`
+	Out             float64 `json:"out"`
+	Free            bool    `json:"free,omitempty"`
+	MaxInputTokens  int64   `json:"max_input_tokens,omitempty"`
+	MaxOutputTokens int64   `json:"max_output_tokens,omitempty"`
 }
+
+// PriceState distinguishes explicit free pricing from missing/incomplete entries.
+type PriceState string
+
+const (
+	PriceUnknown PriceState = "unknown"
+	PriceFree    PriceState = "free"
+	PricePaid    PriceState = "paid"
+)
+
+func (p Price) State(known bool) PriceState {
+	if !known {
+		return PriceUnknown
+	}
+	if p.In > 0 || p.Out > 0 {
+		return PricePaid
+	}
+	if p.Free {
+		return PriceFree
+	}
+	return PriceUnknown
+}
+func (p Price) Cost(in, out int64) float64 { return (float64(in)*p.In + float64(out)*p.Out) / 1e6 }
 
 // Keys resolves the provider keys from the environment. Keys are never stored
 // in the config file. A provider with no key_envs gets one empty key (keyless
@@ -111,18 +141,24 @@ type Breaker struct {
 }
 
 type Config struct {
-	Listen              string     `json:"listen"`
-	DataDir             string     `json:"data_dir"`
-	Retries             int        `json:"retries"`
-	FirstByteTimeoutSec int        `json:"first_byte_timeout_sec"`
-	Breaker             Breaker    `json:"breaker"`
-	Providers           []Provider `json:"providers"`
-	Combos              []Combo    `json:"combos"`
+	Listen                 string     `json:"listen"`
+	DataDir                string     `json:"data_dir"`
+	Retries                int        `json:"retries"`
+	FirstByteTimeoutSec    int        `json:"first_byte_timeout_sec"`
+	ResponseIdleTimeoutSec int        `json:"response_idle_timeout_sec,omitempty"`
+	Breaker                Breaker    `json:"breaker"`
+	Providers              []Provider `json:"providers"`
+	Combos                 []Combo    `json:"combos"`
 	// Pricing is keyed "provider/model". Missing entries cost 0 (free tier).
 	Pricing map[string]Price `json:"pricing"`
 	// Budget stops spending once a daily or monthly USD cap is reached. It uses
 	// the pricing table, so only priced targets count toward it.
 	Budget Budget `json:"budget"`
+	// StrictBudget is startup-only and preserves legacy soft caps when false.
+	NetworkPolicy            string                       `json:"network_policy,omitempty"` // startup-only, legacy by default
+	StrictBudget             bool                         `json:"strict_budget,omitempty"`
+	ModelCapabilities        map[string]ModelCapabilities `json:"model_capabilities,omitempty"`
+	RequireKnownCapabilities bool                         `json:"require_known_capabilities,omitempty"`
 	// Aliases map a model name a client sends to a combo (or provider/model).
 	// "*" matches any run of characters: {"claude-opus-*": "smart", "claude-*haiku*": "fast"}.
 	Aliases map[string]string `json:"aliases"`
@@ -172,6 +208,9 @@ func (c *Config) ApplyDefaults() {
 	if c.FirstByteTimeoutSec == 0 {
 		c.FirstByteTimeoutSec = 60
 	}
+	if c.ResponseIdleTimeoutSec == 0 {
+		c.ResponseIdleTimeoutSec = 120
+	}
 	if c.Breaker.Threshold == 0 {
 		c.Breaker.Threshold = 3
 	}
@@ -200,6 +239,15 @@ func (c *Config) ApplyDefaults() {
 }
 
 func (c *Config) Validate() error {
+	if !egress.Valid(c.NetworkPolicy) {
+		return fmt.Errorf("config: invalid network_policy")
+	}
+	if egress.Protected(c.NetworkPolicy) && c.BodyLogs.Enabled {
+		return fmt.Errorf("config: body logs must be disabled in protected network mode")
+	}
+	if c.ResponseIdleTimeoutSec < 0 || c.FirstByteTimeoutSec < 0 {
+		return fmt.Errorf("config: timeout values cannot be negative")
+	}
 	provs := map[string]bool{}
 	for _, p := range c.Providers {
 		if p.Name == "" || strings.Contains(p.Name, "/") {
@@ -209,16 +257,28 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("config: duplicate provider %q", p.Name)
 		}
 		provs[p.Name] = true
+		if egress.Protected(c.NetworkPolicy) && egress.Allows(c.NetworkPolicy, p.Execution) {
+			if err := egress.Endpoint(p.Execution, p.BaseURL); err != nil {
+				return fmt.Errorf("config: provider %q: %w", p.Name, err)
+			}
+		}
+		if p.Execution != "" && p.Execution != "local" && p.Execution != "cloud" && p.Execution != "unknown" {
+			return fmt.Errorf("config: provider %q: invalid execution classification", p.Name)
+		}
 		if p.Type != "openai" && p.Type != "anthropic" && p.Type != "gemini" {
 			return fmt.Errorf("config: provider %q: unsupported type %q", p.Name, p.Type)
 		}
-		if !strings.HasPrefix(p.BaseURL, "http://") && !strings.HasPrefix(p.BaseURL, "https://") {
-			return fmt.Errorf("config: provider %q: base_url must be http(s)", p.Name)
+		u, err := url.Parse(p.BaseURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+			return fmt.Errorf("config: provider %q: base_url must be an absolute http(s) URL without credentials, query or fragment", p.Name)
 		}
+	}
+	if err := c.validateCapabilities(provs); err != nil {
+		return err
 	}
 	for k, pr := range c.Pricing {
 		i := strings.Index(k, "/")
-		if i <= 0 || i == len(k)-1 || !provs[k[:i]] || pr.In < 0 || pr.Out < 0 {
+		if i <= 0 || i == len(k)-1 || !provs[k[:i]] || pr.In < 0 || pr.Out < 0 || math.IsNaN(pr.In) || math.IsNaN(pr.Out) || math.IsInf(pr.In, 0) || math.IsInf(pr.Out, 0) || pr.MaxInputTokens < 0 || pr.MaxOutputTokens < 0 || (pr.Free && (pr.In > 0 || pr.Out > 0)) {
 			return fmt.Errorf("config: pricing key %q must be an existing provider/model with non-negative prices", k)
 		}
 	}

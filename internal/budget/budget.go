@@ -17,6 +17,7 @@ import (
 )
 
 type Guard struct {
+	Ledger  *Ledger // non-nil in strict mode; immutable after startup
 	Store   store.Store
 	Daily   float64 // USD per UTC day, 0 = no cap
 	Monthly float64 // USD per UTC month, 0 = no cap
@@ -49,20 +50,38 @@ func (g *Guard) Enabled() bool {
 	if g == nil {
 		return false
 	}
-	return g.Daily > 0 || g.Monthly > 0 || len(g.KeyCaps) > 0 || len(g.ComboCaps) > 0
+	c := g.Caps()
+	return g.Ledger != nil || c.DailyUSD > 0 || c.MonthlyUSD > 0 || len(c.Keys) > 0 || len(c.Combos) > 0
 }
 
-func (g *Guard) warnPct() float64 {
-	if g.WarningPct <= 0 {
-		return 80
+// Caps returns an independent snapshot safe for concurrent reload and admin reads.
+func (g *Guard) Caps() config.Budget {
+	if g == nil {
+		return config.Budget{}
 	}
-	return g.WarningPct
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return config.Budget{DailyUSD: g.Daily, MonthlyUSD: g.Monthly, WarningPct: g.WarningPct, Keys: cloneLimits(g.KeyCaps), Combos: cloneLimits(g.ComboCaps)}
+}
+
+func cloneLimits(src map[string]config.Limit) map[string]config.Limit {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]config.Limit, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
 }
 
 // Spend returns USD spent today and this month (UTC), plus per-key and
 // per-combo month spend. Results are cached for a few seconds so a busy
 // router does not rescan the log on every request.
 func (g *Guard) Spend() (day, month float64) {
+	if g.Ledger != nil {
+		return g.Ledger.Spend(g.now())
+	}
 	d, m, _, _ := g.spendAll()
 	return d, m
 }
@@ -114,7 +133,7 @@ func (g *Guard) spendAll() (day, month float64, perKey, perCmb map[string]config
 func (g *Guard) SetCaps(b config.Budget) {
 	g.mu.Lock()
 	g.Daily, g.Monthly = b.DailyUSD, b.MonthlyUSD
-	g.KeyCaps, g.ComboCaps = b.Keys, b.Combos
+	g.KeyCaps, g.ComboCaps = cloneLimits(b.Keys), cloneLimits(b.Combos)
 	g.WarningPct = b.WarningPct
 	g.mu.Unlock()
 }
@@ -122,15 +141,16 @@ func (g *Guard) SetCaps(b config.Budget) {
 // Check returns a message when a global cap has been reached, or "" when
 // requests may go ahead. It says nothing about per-key or per-combo caps.
 func (g *Guard) Check() string {
-	if g == nil || (g.Daily <= 0 && g.Monthly <= 0) {
+	c := g.Caps()
+	if g == nil || (c.DailyUSD <= 0 && c.MonthlyUSD <= 0) {
 		return ""
 	}
 	d, m := g.Spend()
 	switch {
-	case g.Daily > 0 && d >= g.Daily:
-		return fmt.Sprintf("daily budget of $%.2f reached ($%.2f spent today). It resets at 00:00 UTC.", g.Daily, d)
-	case g.Monthly > 0 && m >= g.Monthly:
-		return fmt.Sprintf("monthly budget of $%.2f reached ($%.2f spent this month). It resets on the 1st at 00:00 UTC.", g.Monthly, m)
+	case c.DailyUSD > 0 && d >= c.DailyUSD:
+		return fmt.Sprintf("daily budget of $%.2f reached ($%.2f spent today). It resets at 00:00 UTC.", c.DailyUSD, d)
+	case c.MonthlyUSD > 0 && m >= c.MonthlyUSD:
+		return fmt.Sprintf("monthly budget of $%.2f reached ($%.2f spent this month). It resets on the 1st at 00:00 UTC.", c.MonthlyUSD, m)
 	}
 	return ""
 }
@@ -148,13 +168,14 @@ func capBreached(l config.Limit, spent config.Limit) string {
 
 // CheckKey returns a message when the client key's own cap is reached.
 func (g *Guard) CheckKey(k *auth.Key) string {
-	if g == nil || k == nil || len(g.KeyCaps) == 0 {
+	c := g.Caps()
+	if g == nil || k == nil || len(c.Keys) == 0 {
 		return ""
 	}
 	_, _, perKey, _ := g.spendAll()
-	l, ok := g.KeyCaps[k.ID]
+	l, ok := c.Keys[k.ID]
 	if !ok {
-		l, ok = g.KeyCaps[k.Name]
+		l, ok = c.Keys[k.Name]
 	}
 	if !ok {
 		return ""
@@ -164,11 +185,12 @@ func (g *Guard) CheckKey(k *auth.Key) string {
 
 // CheckCombo returns a message when the combo's own cap is reached.
 func (g *Guard) CheckCombo(name string) string {
-	if g == nil || name == "" || len(g.ComboCaps) == 0 {
+	c := g.Caps()
+	if g == nil || name == "" || len(c.Combos) == 0 {
 		return ""
 	}
 	_, _, _, perCmb := g.spendAll()
-	l, ok := g.ComboCaps[name]
+	l, ok := c.Combos[name]
 	if !ok {
 		return ""
 	}
@@ -181,21 +203,49 @@ func (g *Guard) Warning() string {
 	if g == nil || !g.Enabled() {
 		return ""
 	}
-	pct := g.warnPct()
-	d, m, perKey, perCmb := g.spendAll()
+	c := g.Caps()
+	pct := c.WarningPct
+	if pct < 0 {
+		return ""
+	}
+	if pct == 0 {
+		pct = 80
+	}
+	var d, m float64
+	var perKey, perCmb map[string]config.Limit
+	if g.Ledger != nil {
+		l := g.Ledger
+		l.mu.Lock()
+		now := g.now()
+		glob, _, _ := l.totals(now, "")
+		d, m = float64(glob.day)/units, float64(glob.month)/units
+		perKey, perCmb = map[string]config.Limit{}, map[string]config.Limit{}
+		for id := range c.Keys {
+			_, k, _ := l.totals(now, id)
+			perKey[id] = config.Limit{DailyUSD: float64(k.day) / units, MonthlyUSD: float64(k.month) / units}
+		}
+		for name := range c.Combos {
+			_, _, cs := l.totals(now, "", name)
+			v := cs[name]
+			perCmb[name] = config.Limit{DailyUSD: float64(v.day) / units, MonthlyUSD: float64(v.month) / units}
+		}
+		l.mu.Unlock()
+	} else {
+		d, m, perKey, perCmb = g.spendAll()
+	}
 	over := func(limit, spent float64, what string) string {
 		if limit > 0 && spent >= limit*pct/100 {
 			return fmt.Sprintf("%s is at %.0f%% of its $%.2f cap ($%.2f spent)", what, spent/limit*100, limit, spent)
 		}
 		return ""
 	}
-	if msg := over(g.Daily, d, "the daily budget"); msg != "" {
+	if msg := over(c.DailyUSD, d, "the daily budget"); msg != "" {
 		return msg
 	}
-	if msg := over(g.Monthly, m, "the monthly budget"); msg != "" {
+	if msg := over(c.MonthlyUSD, m, "the monthly budget"); msg != "" {
 		return msg
 	}
-	for id, l := range g.KeyCaps {
+	for id, l := range c.Keys {
 		spent := perKey[id]
 		if msg := over(l.DailyUSD, spent.DailyUSD, "key "+id+" daily budget"); msg != "" {
 			return msg
@@ -204,7 +254,7 @@ func (g *Guard) Warning() string {
 			return msg
 		}
 	}
-	for name, l := range g.ComboCaps {
+	for name, l := range c.Combos {
 		spent := perCmb[name]
 		if msg := over(l.DailyUSD, spent.DailyUSD, "combo "+name+" daily budget"); msg != "" {
 			return msg
