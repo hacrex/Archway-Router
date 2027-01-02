@@ -1,0 +1,248 @@
+// Package workspace provides an isolated, loopback-only UI bridge to the
+// existing Archway gateway. It is not a general-purpose HTTP proxy.
+package workspace
+
+import (
+	"bytes"
+	"context"
+	"embed"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed web/index.html web/app.js web/style.css web/icon.svg web/stream.mjs
+var assets embed.FS
+
+const maxRequest = 2 << 20
+
+type bridge struct {
+	gateway      *url.URL
+	host, origin string
+	client       *http.Client
+}
+
+func loopbackHost(host string) bool {
+	h, p, err := net.SplitHostPort(host)
+	if err != nil {
+		return false
+	}
+	ip, err := netip.ParseAddr(h)
+	n, perr := strconv.Atoi(p)
+	return err == nil && ip.Zone() == "" && ip.IsLoopback() && perr == nil && n > 0 && n <= 65535
+}
+
+// New requires explicit numeric loopback endpoints. Host pinning blocks
+// DNS-rebinding requests; the custom header and Origin check block cross-site
+// browser API calls. The workspace does not store keys or transcripts.
+func New(gateway, host string) (http.Handler, error) {
+	u, err := url.Parse(gateway)
+	if err != nil || u.Scheme != "http" || !loopbackHost(u.Host) || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawPath != "" || (u.Path != "" && u.Path != "/" && u.Path != "/v1" && u.Path != "/v1/") {
+		return nil, errors.New("gateway must be an HTTP numeric loopback URL with explicit port")
+	}
+	if !loopbackHost(host) || u.Host == host {
+		return nil, errors.New("workspace host must be numeric loopback and distinct from the gateway")
+	}
+	u.Path = ""
+	tr := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           (&net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		ResponseHeaderTimeout: 90 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		MaxIdleConns:          8,
+		MaxConnsPerHost:       16,
+	}
+	b := &bridge{gateway: u, host: host, origin: "http://" + host, client: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
+	return b, nil
+}
+
+func (b *bridge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Cross-Origin-Resource-Policy", "same-origin")
+	h.Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+	if r.Host != b.host {
+		fail(w, 403, "unexpected workspace host")
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		if r.Header.Get("X-Archway-Workspace") != "1" || (r.Header.Get("Origin") != "" && r.Header.Get("Origin") != b.origin) || r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+			fail(w, 403, "workspace origin required")
+			return
+		}
+		b.api(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		fail(w, 405, "method not allowed")
+		return
+	}
+	files := map[string]string{"/": "index.html", "/app.js": "app.js", "/style.css": "style.css", "/icon.svg": "icon.svg", "/stream.mjs": "stream.mjs"}
+	name, ok := files[r.URL.Path]
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := assets.ReadFile("web/" + name)
+	if err != nil {
+		fail(w, 500, "workspace resource unavailable")
+		return
+	}
+	contentType := map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8", "icon.svg": "image/svg+xml", "stream.mjs": "text/javascript; charset=utf-8"}[name]
+	h.Set("Content-Type", contentType)
+	w.Write(body)
+}
+
+func fail(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"message": message}})
+}
+
+func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
+	var path, method string
+	switch r.URL.Path {
+	case "/api/health":
+		path, method = "/healthz", http.MethodGet
+	case "/api/models":
+		path, method = "/v1/models", http.MethodGet
+	case "/api/capabilities":
+		path, method = "/v1/archway/capabilities", http.MethodGet
+	case "/api/chat":
+		path, method = "/v1/chat/completions", http.MethodPost
+	default:
+		fail(w, 404, "unknown workspace endpoint")
+		return
+	}
+	if r.Method != method {
+		fail(w, 405, "method not allowed")
+		return
+	}
+	if r.URL.Path != "/api/health" && !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
+		fail(w, 401, "gateway client key required")
+		return
+	}
+	target := *b.gateway
+	target.Path = path
+	if r.URL.Path == "/api/capabilities" {
+		model := r.URL.Query().Get("model")
+		if model == "" || len(model) > 1024 {
+			fail(w, 400, "model required")
+			return
+		}
+		target.RawQuery = url.Values{"model": {model}}.Encode()
+	}
+	var input io.Reader
+	if method == http.MethodPost {
+		kind, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if kind != "application/json" {
+			fail(w, 415, "JSON required")
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequest))
+		if err != nil {
+			fail(w, 413, "request exceeds workspace size limit")
+			return
+		}
+		var req struct {
+			Model    string `json:"model"`
+			Messages []struct {
+				Role    string `json:"role"`
+				Content string `json:"content"`
+			} `json:"messages"`
+			Stream bool `json:"stream"`
+		}
+		if len(raw) == 0 || json.Unmarshal(raw, &req) != nil || req.Model == "" || len(req.Messages) == 0 || !req.Stream {
+			fail(w, 400, "model, messages and stream=true are required")
+			return
+		}
+		if len(req.Model) > 1024 || len(req.Messages) > 120 {
+			fail(w, 400, "model or conversation exceeds workspace limit")
+			return
+		}
+		for _, message := range req.Messages {
+			if (message.Role != "user" && message.Role != "assistant") || strings.TrimSpace(message.Content) == "" {
+				fail(w, 400, "only non-empty user and assistant text messages are supported")
+				return
+			}
+		}
+		// Re-encode only supported fields; do not allow arbitrary gateway options.
+		inputBytes, err := json.Marshal(map[string]any{"model": req.Model, "messages": req.Messages, "stream": true})
+		if err != nil {
+			fail(w, 400, "invalid chat request")
+			return
+		}
+		input = bytes.NewReader(inputBytes)
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	up, err := http.NewRequestWithContext(ctx, method, target.String(), input)
+	if err != nil {
+		fail(w, 500, "could not prepare gateway request")
+		return
+	}
+	if r.URL.Path != "/api/health" {
+		up.Header.Set("Authorization", r.Header.Get("Authorization"))
+	}
+	if method == http.MethodPost {
+		up.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := b.client.Do(up)
+	if err != nil {
+		fail(w, 502, "local gateway unavailable")
+		return
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		fail(w, 502, "gateway redirect refused")
+		return
+	}
+	for _, key := range []string{"Content-Type", "X-Archway-Target", "X-Archway-Budget-Warning"} {
+		if v := resp.Header.Get(key); v != "" {
+			w.Header().Set(key, v)
+		}
+	}
+	// Bound JSON responses; preserve SSE incrementally without buffering.
+	if r.URL.Path != "/api/chat" || resp.StatusCode/100 != 2 {
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+		if err != nil || len(raw) > 4<<20 {
+			fail(w, 502, "gateway response unavailable or too large")
+			return
+		}
+		w.WriteHeader(resp.StatusCode)
+		w.Write(raw)
+		return
+	}
+	if kind, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); kind != "text/event-stream" {
+		fail(w, 502, "gateway did not return an SSE stream")
+		return
+	}
+	w.WriteHeader(resp.StatusCode)
+	rc := http.NewResponseController(w)
+	buf := make([]byte, 16<<10)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			if _, e := w.Write(buf[:n]); e != nil {
+				return
+			}
+			if e := rc.Flush(); e != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}

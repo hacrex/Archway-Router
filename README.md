@@ -345,3 +345,20 @@ make test        # go vet + go test -race
 Provider failures are simulated with `httptest` servers. The phase 2 exit check
 is covered by `TestProviderKilledMidSession`: a provider is shut down mid-session
 and later requests succeed on the next target with no error returned.
+
+## Archway AI workspace preview (M1)
+
+The original Archway desktop-style workspace is available as a separate
+browser-hosted, local-only bridge to the existing Go gateway. No native
+desktop installer or persistent conversation store is included yet.
+
+```sh
+# Terminal 1: existing gateway, with your config and provider keys
+go run ./cmd/archway serve -config config.json
+# Terminal 2: workspace (open the printed loopback URL)
+go run ./cmd/archway-desktop -gateway http://127.0.0.1:8787
+```
+
+Use a gateway **client key** to connect, select a route and stream text
+chat. The workspace keeps the key and chats in tab memory; gateway logging
+and provider policies still apply. See [Milestone 1 architecture](docs/MILESTONE_1.md).

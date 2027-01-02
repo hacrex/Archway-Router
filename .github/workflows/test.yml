@@ -31,6 +31,15 @@ jobs:
         run: go vet ./...
       - name: go test (with race detector)
         run: go test -race -count=1 ./...
+      - name: Compile desktop workspace preview
+        shell: bash
+        run: |
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          go build -buildvcs=false -o "archway-desktop-preview$suffix" ./cmd/archway-desktop
+      - name: Workspace JavaScript stream parser tests
+        if: runner.os == 'Linux'
+        run: node --test internal/workspace/web/stream.test.mjs
       - name: Offline API and CLI golden smoke
         shell: bash
         run: |

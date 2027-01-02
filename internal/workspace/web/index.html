@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Archway AI — Workspace</title>
+<link rel="icon" href="/icon.svg"><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar" id="sidebar" aria-label="Workspace navigation">
+    <div class="brand"><img src="/icon.svg" alt="" width="40" height="40"><div><strong>ARCHWAY<span> AI</span></strong><small>Personal workspace</small></div><button id="close-sidebar" class="icon-btn mobile-menu" aria-label="Close conversations">×</button></div>
+    <button class="primary new-chat" id="new-chat"><span aria-hidden="true">＋</span> New chat <kbd>Ctrl K</kbd></button>
+    <div class="nav-label">Workspace</div>
+    <nav class="nav"><button class="nav-item active" id="chat-nav" aria-current="page"><span class="nav-icon" aria-hidden="true">◫</span> Chat</button><button class="nav-item" id="models-nav"><span class="nav-icon" aria-hidden="true">◈</span> Models</button></nav>
+    <div class="nav-label history-label">Conversations <span id="history-count">0</span></div>
+    <div id="history" class="history" aria-label="Session conversations"></div>
+    <div class="sidebar-bottom">
+      <div class="connection"><span id="connection-dot" class="dot"></span><div><strong id="connection-state">Disconnected</strong><small id="connection-desc">Connect your gateway</small></div></div>
+      <button class="nav-item" id="settings-nav"><span class="nav-icon" aria-hidden="true">⚙</span> Settings</button>
+      <button class="nav-item" id="theme-toggle"><span class="nav-icon" aria-hidden="true">◐</span><span id="theme-label">Dark mode</span></button>
+      <div class="sidebar-foot">ARCHWAY / WORKSPACE PREVIEW</div>
+    </div>
+  </aside>
+  <main class="main">
+    <header class="topbar">
+      <div class="top-left"><button id="menu-toggle" class="icon-btn mobile-menu" aria-label="Toggle conversations" aria-controls="sidebar" aria-expanded="false">☰</button><div><span class="eyebrow">Workspace</span><h1 id="chat-title">New conversation</h1></div></div>
+      <div class="top-actions"><label for="model-picker" class="model-label">Model</label><select id="model-picker" aria-label="Select model" disabled><option value="">Connect to load models</option></select><button class="icon-btn" id="connect-button" aria-label="Connection settings" title="Connection settings">⚙</button></div>
+    </header>
+    <section class="conversation" id="conversation" aria-label="Conversation">
+      <div id="welcome" class="welcome">
+        <div class="welcome-mark"><img src="/icon.svg" alt="" width="58" height="58"></div>
+        <h2>Think without<br>boundaries.</h2>
+        <p>One workspace. Every model.</p>
+        <div class="suggestions" aria-label="Prompt suggestions">
+          <button class="suggestion" data-prompt="Help me design a reliable system architecture for a new project."><span aria-hidden="true">⌘</span><strong>Build something</strong><small>Explore a system design</small></button>
+          <button class="suggestion" data-prompt="Explain a complex technical topic in simple steps."><span aria-hidden="true">✳</span><strong>Learn something</strong><small>Break down a concept</small></button>
+          <button class="suggestion" data-prompt="Help me turn an idea into a practical action plan."><span aria-hidden="true">↗</span><strong>Plan something</strong><small>Move from idea to action</small></button>
+        </div>
+      </div>
+      <div id="messages" class="messages" aria-live="polite"></div>
+    </section>
+    <div class="composer-wrap">
+      <div id="notice" class="notice" role="status" hidden></div>
+      <form id="composer" class="composer">
+        <label class="sr-only" for="prompt">Message</label><textarea id="prompt" rows="3" maxlength="32768" placeholder="Ask anything, explore ideas, build something…"></textarea>
+        <div class="composer-bar"><div class="composer-meta"><span class="dot amber"></span><span id="route-label">Gateway routing</span><button type="button" class="text-btn" id="clear-prompt" hidden>Clear</button></div><div class="composer-actions"><button type="button" id="stop" class="secondary" hidden>■ Stop</button><button type="submit" id="send" class="send" disabled aria-label="Send message">Send <span aria-hidden="true">↑</span></button></div></div>
+      </form>
+      <div class="footer-note"><span>Sessions stay in this tab. Models may run locally or in the cloud according to gateway policy.</span><span class="shortcut">Enter to send · Shift + Enter for a new line</span></div>
+    </div>
+  </main>
+</div>
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="connect-form" class="dialog-form">
+    <header class="dialog-head"><div><h2 id="settings-title">Gateway connection</h2><p>Use a client key from your existing Archway Router.</p></div><button type="button" class="icon-btn" id="close-settings" aria-label="Close settings">×</button></header>
+    <label for="client-key">Gateway client key</label>
+    <input type="password" id="client-key" autocomplete="off" spellcheck="false" placeholder="Paste your client key" required>
+    <p class="field-note">The key is held in memory only and sent to the configured loopback gateway. It is not written to browser storage. Provider keys remain in the gateway.</p>
+    <div id="connect-error" class="error-text" role="alert"></div>
+    <div class="dialog-actions"><button type="button" id="disconnect" class="secondary">Disconnect</button><button type="submit" class="primary" id="connect-submit">Connect</button></div>
+  </form>
+</dialog>
+<dialog id="models" aria-labelledby="models-title">
+  <div class="dialog-form"><header class="dialog-head"><div><h2 id="models-title">Available models</h2><p>Routes and models from your gateway.</p></div><button type="button" class="icon-btn" id="close-models" aria-label="Close models">×</button></header><div class="model-list" id="model-list"></div><div class="dialog-actions"><button class="secondary" id="refresh-models">Refresh models</button></div></div>
+</dialog>
+<noscript>Archway Workspace requires JavaScript to stream chat responses.</noscript>
+</body>
+</html>
