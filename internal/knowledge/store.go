@@ -174,7 +174,9 @@ func (s *Store) read(name string) ([]byte, error) {
 	}
 	return plain, nil
 }
-func (s *Store) write(name string, data []byte) error {
+func (s *Store) write(name string, data []byte) error { return s.writeRecord(name, data, false) }
+func syncStoreDir(dir string) error                   { return filelock.SyncDirectory(dir) }
+func (s *Store) writeRecord(name string, data []byte, replace bool) error {
 	nonce := make([]byte, s.aead.NonceSize())
 	if _, err := rand.Read(nonce); err != nil {
 		return err
@@ -200,8 +202,12 @@ func (s *Store) write(name string, data []byte) error {
 		return closeErr
 	}
 	path := filepath.Join(s.dir, name)
-	if _, err = os.Lstat(path); !os.IsNotExist(err) {
-		return errors.New("knowledge record already exists or is inaccessible")
+	if st, e := os.Lstat(path); e == nil {
+		if !replace || !st.Mode().IsRegular() {
+			return errors.New("knowledge record already exists or is inaccessible")
+		}
+	} else if !os.IsNotExist(e) {
+		return e
 	}
 	if err = os.Rename(f.Name(), path); err != nil {
 		return err
@@ -289,6 +295,9 @@ func (s *Store) List() ([]Metadata, error) {
 }
 func (s *Store) Delete(id string) error {
 	if _, err := s.Get(id); err != nil {
+		return err
+	}
+	if err := s.removeIndex(id); err != nil {
 		return err
 	}
 	if err := os.Remove(filepath.Join(s.dir, id+".doc")); err != nil {

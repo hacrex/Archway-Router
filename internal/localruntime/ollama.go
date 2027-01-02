@@ -163,6 +163,12 @@ func canonical(name string) string {
 	}
 	return name
 }
+
+// CheckInstalledLocal rejects known remote models before sending user content.
+// Daemon metadata cannot prove that the daemon itself is offline.
+func (c *Client) CheckInstalledLocal(ctx context.Context, name string) error {
+	return c.installed(ctx, name)
+}
 func (c *Client) installed(ctx context.Context, name string) error {
 	if err := validModel(name); err != nil {
 		return err

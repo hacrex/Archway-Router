@@ -412,5 +412,8 @@ See [M2 runtime management](docs/MILESTONE_2.md) for usage and limitations.
 
 Start with `archway knowledge help` for an opt-in encrypted local document
 store, TXT/Markdown/CSV ingestion and citation-ready chunk ranges.
-This foundation performs no embedding, retrieval or model calls. See
+Explicit `knowledge index` and `knowledge search` commands now support
+local-first embeddings, authenticated encrypted vector records and bounded
+cosine retrieval; cloud embeddings require explicit per-call consent.
+No document chat is generated yet. See
 [M3 knowledge workspace](docs/MILESTONE_3.md) for commands and limitations.

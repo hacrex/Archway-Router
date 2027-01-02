@@ -55,12 +55,78 @@ archway knowledge delete -store ./knowledge -id DOCUMENT_ID -confirm
   Avoid sharing shell output. Without the key the store is unrecoverable.
   No server/UI file access is enabled by this batch.
 
+## B03/B04 — Local-first embeddings and encrypted vector retrieval
+
+The operator CLI accepts an explicitly selected embedding model and endpoint.
+Ollama uses /api/embed with truncation disabled and checks installed inventory
+and remote metadata before sending text. OpenAI-compatible servers use
+/v1/embeddings with float encoding and validated response indexes. Both
+validate batch size, count, finite nonzero norms and dimensions (max 4096).
+Batches contain at most eight chunks. No retries, automatically downloaded
+models, or provider fallback. The CLI has a ten-minute overall deadline,
+with a 45-second HTTP timeout per embedding call.
+
+```sh
+archway knowledge index -store ./knowledge -id DOCUMENT_ID -model EMBEDDING_MODEL
+archway knowledge indexes -store ./knowledge
+archway knowledge search -store ./knowledge -model EMBEDDING_MODEL -query "my question" -limit 5
+archway knowledge index -store ./knowledge -id DOCUMENT_ID -model EMBEDDING_MODEL -rebuild
+archway knowledge delete-index -store ./knowledge -id DOCUMENT_ID -confirm
+```
+
+Default is native Ollama at numeric HTTP loopback 127.0.0.1:11434. An
+OpenAI-compatible local server requires -provider openai -endpoint
+http://127.0.0.1:PORT (optional /v1) and -model MODEL. Native Ollama must
+have the model installed and rejects known remote metadata and cloud
+aliases. A loopback service could itself proxy requests or change models;
+Archway cannot prove offline execution. For sensitive content configure
+the runtime offline and use OS-level network controls.
+
+Cloud calls are supported ONLY through the compatible adapter with
+-execution cloud -allow-cloud on each index/search invocation, an explicit
+HTTPS public endpoint, and an explicit model. Optional
+ARCHWAY_EMBEDDING_API_KEY is sent as bearer auth to the selected cloud
+origin. Local compatible auth requires -use-token explicitly; by default
+a cloud token in the environment is not sent to local runtimes. These
+standalone CLI commands do not use gateway routes or gateway client policy:
+their own local-first policy reuses the gateway's origin-bound transport
+with DNS/IP checks, no redirects or proxy. Cloud selection can transmit
+document chunks/query text and incur provider charges. No cloud calls
+are made by tests. Provider errors are sanitized; text and token are not
+persisted in the index. Query flags and plaintext search outputs may be
+visible in shell/process history; use synthetic input for tests.
+
+Each document has at most one encrypted vector record (packed normalized
+float32 values, document hash, chunk profile, provider/origin/model/execution
+identity, dimensions and count). It reuses the workspace AES-GCM key with
+fresh nonce and record-name AAD. It is stored separately from the original
+encrypted document. A failed/aborted rebuild leaves the prior index
+unchanged; the complete new encrypted record is synced and renamed under the
+exclusive store lock. Replacement is atomic where the OS/filesystem supports
+it. Indexing rejects >512 chunks per document or whitespace-only chunks.
+Deletion of a document removes its vector sidecar first; interrupted
+deletion can leave the document without an index, never an orphan that is
+returned by search. Delete-index removes only the index and is confirmed.
+Corrupt/stale indexes fail closed; explicitly delete-index then rebuild.
+
+Search is bounded exact cosine similarity, not ANN or a third-party vector
+database. It searches authenticated indexes matching provider/origin/model/
+execution and a common dimension, with at most 4096 vectors and 20 results.
+Skipped unindexed/mismatched documents are reported; no matching index or
+dimension mismatch fails without silently mixing models. Results preserve
+the original source IDs, byte/line ranges and text. A model identifier is
+not a content-addressed weights identity: rebuild if the server model
+changes. No automatic indexing, database provisioning, chat generation,
+or UI changes. Real-model embedding quality and performance remain
+unvalidated beyond simulated endpoint contracts.
+
+Reference: https://docs.ollama.com/api/embed and
+https://docs.ollama.com/api/openai-embeddings.
+
 ## Planned next batches
 
 | Batch | Scope |
 |---|---|
-| B03 | Embedding provider contract, local-first policy, dimension validation, bounded batching |
-| B04 | Persistent encrypted index/vector storage and retrieval; rebuild and deletion consistency |
 | B05 | Gateway-backed document chat with source ranges and explicit cloud consent |
 | B06 | Hybrid lexical/vector retrieval, evaluation, prompt-injection defenses, privacy tests |
 
