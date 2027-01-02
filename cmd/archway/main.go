@@ -32,6 +32,7 @@ import (
 
 const usage = `archway <command> [flags]
 
+  intelligence              unified task-aware routing (intelligence help)
   agent                     bounded interactive agent loop (agent help)
   mcp                       operator-approved local MCP tools (mcp help)
   knowledge                 local encrypted document workspace (knowledge help)
@@ -67,6 +68,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "intelligence":
+		err = intelligenceCmd(os.Args[2:])
 	case "agent":
 		err = agentCmd(os.Args[2:])
 	case "mcp":

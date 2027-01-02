@@ -127,6 +127,10 @@ func fail(w http.ResponseWriter, status int, message string) {
 }
 
 func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/productivity" || r.URL.Path == "/api/productivity/templates" {
+		b.productivityAPI(w, r)
+		return
+	}
 	var path, method string
 	admin := false
 	switch r.URL.Path {

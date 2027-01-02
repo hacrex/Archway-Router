@@ -437,3 +437,23 @@ The encrypted `archway agent workspace help` preview adds custom profiles,
 operator-authored memory, reusable multi-stage workflows and durable
 stage-boundary resume with explicit reconciliation of interrupted jobs.
 See [M4 workspace examples](docs/MILESTONE_4.md).
+
+## Unified intelligence (M5 preview)
+
+`archway intelligence help` adds metadata-only task-aware route planning
+and protected chat, lexical document Q&A and interactive MCP agent dispatch.
+Explicit candidate routes and cloud consent are required; no automatic
+cross-route retry. See [M5 routing architecture](docs/MILESTONE_5.md).
+
+`archway intelligence collaborate help` adds independently answered
+multi-route comparison, optional critique/synthesis and explicit review of
+each outgoing payload. `archway intelligence contextual help` uses one
+model with selected encrypted profile memory and local lexical document
+context. No automatic cloud sharing or durable memory extraction. See
+[M5 collaboration and contextual intelligence](docs/MILESTONE_5.md).
+
+`archway intelligence productivity list` and `productivity run` add reviewed
+text templates and bounded PNG/JPEG image analysis through protected routes.
+The existing workspace includes a session-only Productivity dialog with
+explicit preview/confirmation and separate cloud-image consent. See
+[M5 media and productivity limits](docs/MILESTONE_5.md#b05b06--multimodal-intelligence-and-productivity-workspace).
