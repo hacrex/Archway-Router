@@ -4,7 +4,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main, milestone-1/desktop-workspace, milestone-2/local-runtime ]
+    branches: [ main, milestone-1/desktop-workspace, milestone-2/local-runtime, milestone-3/knowledge-workspace ]
 
 permissions:
   contents: read
