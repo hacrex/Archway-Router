@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Archway AI
+Comment=Local and cloud AI workspace
+Exec=/opt/archway-ai/archway-ai
+Icon=/opt/archway-ai/archway-ai.svg
+Terminal=false
+Categories=Utility;Development;
+StartupWMClass=archway-ai

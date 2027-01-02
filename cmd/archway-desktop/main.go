@@ -8,10 +8,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/example/archway/internal/workspace"
@@ -21,14 +23,15 @@ func main() {
 	gateway := flag.String("gateway", "http://127.0.0.1:8787", "existing loopback Archway gateway")
 	port := flag.Int("port", 0, "loopback workspace port (0 chooses a free port)")
 	history := flag.String("history-file", "", "opt-in encrypted history file (use a private directory)")
+	parentStdin := flag.Bool("parent-stdin", false, "stop when owning desktop process closes stdin")
 	flag.Parse()
-	if err := run(*gateway, *port, *history); err != nil {
+	if err := run(*gateway, *port, *history, *parentStdin); err != nil {
 		fmt.Fprintln(os.Stderr, "archway-desktop:", err)
 		os.Exit(1)
 	}
 }
 
-func run(gateway string, port int, history string) error {
+func run(gateway string, port int, history string, parentStdin bool) error {
 	if port < 0 || port > 65535 {
 		return errors.New("invalid workspace port")
 	}
@@ -50,8 +53,11 @@ func run(gateway string, port int, history string) error {
 		return err
 	}
 	server := &http.Server{Handler: handler, ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if parentStdin {
+		go func() { _, _ = io.Copy(io.Discard, os.Stdin); stop() }()
+	}
 	server.BaseContext = func(net.Listener) context.Context { return ctx }
 	go func() {
 		<-ctx.Done()

@@ -157,3 +157,34 @@ func TestManagementRedactionAndTokenLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalOnlyBridgeFailsClosed(t *testing.T) {
+	for _, tc := range []struct {
+		profile string
+		want    int
+	}{
+		{`{"network_policy":"local_only","require_local_supported":true}`, 200},
+		{`{"network_policy":"legacy","client_network_policy":"local_only","require_local_supported":true}`, 200},
+		{`{"network_policy":"local_only"}`, 403},
+		{`{"network_policy":"hybrid","require_local_supported":true}`, 403},
+	} {
+		called := false
+		h, _ := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/archway/capabilities" {
+				w.Write([]byte(tc.profile))
+				return
+			}
+			called = true
+			if r.Header.Get("X-Archway-Require-Local") != "1" {
+				t.Error("missing enforcement header")
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Write([]byte("data: [DONE]\n\n"))
+		})
+		headers := map[string]string{"X-Archway-Workspace": "1", "Authorization": "Bearer client", "Content-Type": "application/json", "X-Archway-Require-Local": "1"}
+		got := call(h, "POST", "/api/chat", `{"model":"m","stream":true,"messages":[{"role":"user","content":"test"}]}`, headers).Code
+		if got != tc.want || called != (tc.want == 200) {
+			t.Fatalf("%s: status=%d forwarded=%v", tc.profile, got, called)
+		}
+	}
+}

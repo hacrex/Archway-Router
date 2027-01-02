@@ -7,7 +7,8 @@ const state = { key: "", models: [], conversations: [], current: null, pending: 
 let historyVault=null, historyQueue=Promise.resolve(), historyBusy=false;
 const historyToken=new URLSearchParams(location.hash.slice(1)).get("history")||"";
 let adminToken="", adminConfig=null, adminEpoch=0, adminBusy=false;
-let profileEpoch=0;
+let profileEpoch=0,policyEpoch=0;
+const native=window.archwayDesktop;
 const current = () => state.conversations.find(c => c.id === state.current);
 const text = (node, value) => { node.textContent = value; };
 function element(tag, cls, value) {
@@ -54,7 +55,7 @@ function renderModels(preferred = "") {
   for (const name of state.models.filter(n=>n.toLowerCase().includes($("model-search").value.toLowerCase()))) {
     const button = element("button", "", name);
     button.type = "button"; button.disabled = !!state.pending;
-    button.addEventListener("click", () => { if (state.pending) return; modelPicker.value = name; if(current())current().model=name; saveHistory(); showProfile(name); updateControls(); });
+    button.addEventListener("click", () => { if (state.pending) return; modelPicker.value = name; if(current())current().model=name; saveHistory(); showProfile(name); refreshPolicy(); updateControls(); });
     list.append(button);
   }
   updateControls();
@@ -63,6 +64,7 @@ async function api(path, options = {}, key = state.key) {
   const headers = { "X-Archway-Workspace": "1" };
   if (key) headers.Authorization = "Bearer " + key;
   if (options.body) headers["Content-Type"] = "application/json";
+  if(path==="/api/chat" && $("require-local").checked)headers["X-Archway-Require-Local"]="1";
   return fetch(path, { ...options, headers, cache: "no-store", credentials: "omit", redirect: "error" });
 }
 function messageForStatus(status) {
@@ -92,8 +94,10 @@ async function connect(event) {
     if (attempt !== state.connectAttempt) return;
     if (state.pending) state.pending.controller.abort();
     state.key = key; state.models = models;
+    let saveError="";
+    if(native&&$("remember-key").checked){try{await desktopCall("remember",key);}catch(err){saveError=err.message;}}
     $("client-key").value = ""; renderModels(current()?.model); showConnection(true); notice();
-    $("settings").close(); $("prompt").focus();
+    $("settings").close(); $("prompt").focus(); refreshPolicy(); if(saveError)notice(saveError,true);
   } catch (err) {
     if (attempt === state.connectAttempt) text($("connect-error"), err.name === "TimeoutError" ? "Connection timed out." : err.message);
   } finally { if (attempt === state.connectAttempt) $("connect-submit").disabled = false; }
@@ -102,12 +106,13 @@ function disconnect() {
   state.connectAttempt++;
   if (state.pending) state.pending.controller.abort();
   state.key = ""; state.models = [];
-  $("client-key").value = ""; $("connect-submit").disabled = false; renderModels(); showConnection(false);
+  $("client-key").value = ""; $("connect-submit").disabled = false; renderModels(); showConnection(false); refreshPolicy();
   text($("connect-error"), ""); $("settings").close();
 }
 function openSettings() {
   $("client-key").value = ""; text($("connect-error"), "");
   if (!$("settings").open) $("settings").showModal();
+  if(native)refreshDesktop();
 }
 function closeSidebar() { document.querySelector(".shell").classList.remove("sidebar-open"); $("menu-toggle").setAttribute("aria-expanded", "false"); }
 function newConversation() {
@@ -162,7 +167,7 @@ function render() {
   $("welcome").hidden = !!chat?.messages.length;
   container.replaceChildren();
   for (const msg of chat?.messages || []) container.append(renderMessage(msg).row);
-  renderHistory(); updateControls(); scrollBottom();
+  renderHistory(); updateControls(); scrollBottom(); refreshPolicy();
 }
 async function send(event) {
   event?.preventDefault();
@@ -242,12 +247,12 @@ $("menu-toggle").addEventListener("click", () => {
 $("composer").addEventListener("submit", send);
 $("prompt").addEventListener("input", updateControls);
 $("prompt").addEventListener("keydown", e => { if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!$("send").disabled) send(); } });
-$("model-picker").addEventListener("change", () => { text($("route-label"),"Gateway routing"); if(current())current().model=$("model-picker").value; saveHistory(); updateControls(); });
+$("model-picker").addEventListener("change", () => { text($("route-label"),"Gateway routing"); if(current())current().model=$("model-picker").value; saveHistory(); refreshPolicy(); updateControls(); });
 $("stop").addEventListener("click", () => state.pending?.controller.abort());
 $("clear-prompt").addEventListener("click", () => { $("prompt").value = ""; updateControls(); $("prompt").focus(); });
 document.querySelectorAll("[data-prompt]").forEach(button => button.addEventListener("click", () => { $("prompt").value = button.dataset.prompt; updateControls(); $("prompt").focus(); if (!state.key) openSettings(); }));
 document.addEventListener("keydown", e => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") { e.preventDefault(); newConversation(); } });
-wireHistory(); wireManagement();
+wireHistory(); wireManagement(); wireDesktop();
 if (matchMedia("(prefers-color-scheme: dark)").matches) $("theme-toggle").click();
 newConversation();
 
@@ -379,4 +384,47 @@ function wireManagement(){
   $("route-form").addEventListener("submit",e=>{e.preventDefault();const name=$("route-name").value,provider=$("route-provider").value,model=$("route-model").value;if(!adminConfig||!provider||!model)return;if(!confirm("Create route "+name+" → "+provider+"/"+model+"?"))return;
     adminAction(async epoch=>{const cfg=await management("/api/provider-config");if(epoch!==adminEpoch)return;if(cfg.combos?.some(c=>c.name===name))throw new Error("Route already exists. Use a new name.");await management("/api/route-save?name="+encodeURIComponent(name),"POST",{strategy:"priority",targets:[{provider,model}]});if(epoch!==adminEpoch)return;adminConfig=await management("/api/provider-config");if(epoch!==adminEpoch)return;text($("admin-status"),"Route created. Refresh models using your client key.");$("route-name").value="";});
   });
+}
+
+async function refreshPolicy(){
+  const epoch=++policyEpoch,model=$("model-picker").value,key=state.key,badge=$("policy-label");
+  badge.classList.remove("verified");
+  text(badge,$("require-local").checked?"Local-only required":"Policy unverified");
+  if(!key||!model)return;
+  try{
+    const res=await api("/api/capabilities?model="+encodeURIComponent(model),{signal:AbortSignal.timeout(8000)},key);
+    if(!res.ok)return;
+    const p=routeSummary(await res.json());
+    if(epoch!==policyEpoch||state.key!==key||$("model-picker").value!==model)return;
+    text(badge,p.localEnforced?"Gateway local-only":$("require-local").checked?"Local-only required · unverified":p.execution);
+    badge.classList.toggle("verified",p.localEnforced);
+  }catch{}
+}
+async function desktopCall(name,...args){
+  const result=await native[name](...args);
+  if(!result?.ok)throw new Error(result?.error||"Desktop action failed.");
+  return result.value;
+}
+async function refreshDesktop(){
+  if(!native)return;
+  try{
+    const s=await desktopCall("status");
+    text($("desktop-status"),(s.owned?"App-owned gateway":s.healthy?"External gateway":"Gateway not running")+" · "+s.gateway+" · "+(s.vault.available?"OS credential protection available":"Session credentials only"));
+    $("remember-key").disabled=!s.vault.available;
+    $("remember-key").checked=false;
+    $("use-saved-key").disabled=!s.vault.available||!s.vault.present;
+    $("forget-saved-key").disabled=!s.vault.present;
+    $("start-gateway").disabled=s.owned||s.healthy;$("stop-gateway").disabled=!s.owned;
+  }catch(err){text($("desktop-status"),err.message);}
+}
+function wireDesktop(){
+  $("require-local").addEventListener("change",refreshPolicy);
+  if(!native)return;
+  $("desktop-controls").hidden=false;text($("workspace-mode"),"ARCHWAY / DESKTOP PREVIEW");
+  const action=async(fn)=>{try{await fn();}catch(err){text($("connect-error"),err.message);}finally{await refreshDesktop();}};
+  $("use-saved-key").addEventListener("click",()=>action(async()=>{const key=await desktopCall("savedKey");if(key){$("client-key").value=key;await connect({preventDefault(){}});}}));
+  $("forget-saved-key").addEventListener("click",()=>action(()=>desktopCall("forget")));
+  $("start-gateway").addEventListener("click",()=>action(()=>desktopCall("startGateway")));
+  $("stop-gateway").addEventListener("click",()=>action(async()=>{const result=await desktopCall("stopGateway");if(!result.owned)disconnect();}));
+  refreshDesktop();
 }

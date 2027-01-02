@@ -176,6 +176,10 @@ func (s *Server) capabilities(w http.ResponseWriter, r *http.Request, k *auth.Ke
 }
 
 func (s *Server) chat(w http.ResponseWriter, r *http.Request, k *auth.Key) {
+	if r.Header.Get("X-Archway-Require-Local") == "1" && s.Router.NetworkPolicy() != egress.LocalOnly && k.NetworkPolicy != egress.LocalOnly {
+		writeErr(w, 403, "permission_denied", "local-only gateway or client policy required")
+		return
+	}
 	start := time.Now()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
 	if err != nil {

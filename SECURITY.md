@@ -49,3 +49,14 @@ Gatekeeper will show a warning on first run. To eliminate this:
 - Go runtime/standard library includes toolchain-vendored modules; no project external Go modules. See [License and provenance](docs/LICENSE_AND_PROVENANCE.md) for reviewed notices and release gates.
 - The admin UI embeds all HTML/CSS/JS at compile time (`//go:embed`) — no
   external assets are loaded at runtime.
+
+### Desktop preview trust boundary
+
+The optional M1 desktop shell is a separately packaged Electron application.
+It starts an isolated loopback bridge and may explicitly start/stop its own
+gateway process. The renderer has no Node access and cannot navigate to
+external content; privileged IPC verifies the originating main frame.
+Client-key storage is opt-in, endpoint-bound and OS-protected where
+available; insecure Linux fallback is refused. History uses separately
+passphrase-encrypted snapshots. Desktop preview artifacts are not
+production-signed. See [M1 desktop security and limitations](docs/MILESTONE_1.md).

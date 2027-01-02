@@ -18,3 +18,8 @@ test("capability summary preserves unknown and mixed targets",()=>{
  const p=routeSummary({targets:[{execution:"local",capabilities:{effective:{chat:"supported"},max_output_tokens:4096}},{execution:"cloud",capabilities:{effective:{chat:"unsupported"},max_output_tokens:2048}}]});
  assert.equal(p.execution,"Mixed / uncertain");assert.equal(p.features[0].status,"varies");assert.equal(p.maxOutput,2048);assert.equal(p.features[2].status,"unknown");assert.equal(routeSummary({targets:[]}).execution,"No eligible targets");
 });
+test("local-only indicator requires explicit protocol support, never model labels",()=>{
+ assert.equal(routeSummary({targets:[{execution:"local",loopback_endpoint:true}],network_policy:"local_only"}).localEnforced,false);
+ assert.equal(routeSummary({targets:[],network_policy:"legacy",client_network_policy:"local_only",require_local_supported:true}).localEnforced,true);
+ assert.equal(routeSummary({targets:[{execution:"local"}],network_policy:"hybrid",require_local_supported:true}).localEnforced,false);
+});

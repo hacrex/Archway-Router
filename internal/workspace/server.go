@@ -190,6 +190,7 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 		target.RawQuery = url.Values{"provider": {name}}.Encode()
 	}
 	var input io.Reader
+	localModel := ""
 	if admin && (method == http.MethodPost || method == http.MethodPut) {
 		raw, err := adminBody(w, r)
 		if err != nil {
@@ -235,6 +236,7 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Re-encode only supported fields; do not allow arbitrary gateway options.
+		localModel = req.Model
 		payload := map[string]any{"model": req.Model, "messages": req.Messages, "stream": true}
 		if req.MaxTokens != nil {
 			payload["max_tokens"] = *req.MaxTokens
@@ -258,6 +260,14 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 	}
 	if method == http.MethodPost || method == http.MethodPut {
 		up.Header.Set("Content-Type", "application/json")
+	}
+	if r.URL.Path == "/api/chat" && r.Header.Get("X-Archway-Require-Local") == "1" {
+		// Older gateway builds do not implement the header; verify advertised enforcement before forwarding.
+		if !b.supportsLocal(ctx, authHeader, localModel) {
+			fail(w, 403, "gateway does not verify local-only enforcement")
+			return
+		}
+		up.Header.Set("X-Archway-Require-Local", "1")
 	}
 
 	resp, err := b.client.Do(up)
@@ -319,4 +329,35 @@ func (b *bridge) api(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+}
+
+// A compatible gateway advertises both enforced policy and header support.
+// The gateway rechecks the policy in the actual authenticated chat handler.
+func (b *bridge) supportsLocal(ctx context.Context, authHeader, model string) bool {
+	target := *b.gateway
+	target.Path = "/v1/archway/capabilities"
+	target.RawQuery = url.Values{"model": {model}}.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", authHeader)
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, (4<<20)+1))
+	if err != nil || len(raw) > 4<<20 {
+		return false
+	}
+	var p struct {
+		Supported bool   `json:"require_local_supported"`
+		Gateway   string `json:"network_policy"`
+		Client    string `json:"client_network_policy"`
+	}
+	return json.Unmarshal(raw, &p) == nil && p.Supported && (p.Gateway == "local_only" || p.Client == "local_only")
 }

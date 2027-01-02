@@ -1,0 +1,12 @@
+{
+  "name": "archway-ai",
+  "productName": "Archway AI",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local-first Archway AI desktop workspace (M1 preview)",
+  "main": "main.cjs",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test *.test.cjs"
+  }
+}

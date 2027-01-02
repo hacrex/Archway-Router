@@ -10,5 +10,6 @@ export function routeSummary(profile) {
     return {name,status};
   });
   const limits=targets.map(t=>t.capabilities?.max_output_tokens);
-  return {execution,features,targetCount:targets.length,requireKnown:profile?.require_known_capabilities===true,maxOutput:limits.length&&limits.every(x=>Number.isSafeInteger(x)&&x>0)?Math.min(...limits):null};
+  const localEnforced=profile?.require_local_supported===true&&(profile.network_policy==="local_only"||profile.client_network_policy==="local_only");
+  return {localEnforced,execution,features,targetCount:targets.length,requireKnown:profile?.require_known_capabilities===true,maxOutput:limits.length&&limits.every(x=>Number.isSafeInteger(x)&&x>0)?Math.min(...limits):null};
 }
