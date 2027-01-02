@@ -4,7 +4,7 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
+    branches: [ main, milestone-1/desktop-workspace ]
 
 permissions:
   contents: read
@@ -37,6 +37,8 @@ jobs:
           suffix=""
           if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
           go build -buildvcs=false -o "archway-desktop-preview$suffix" ./cmd/archway-desktop
+      - name: Desktop notice regression tests
+        run: python scripts/test-desktop-notices.py
       - name: Workspace JavaScript tests
         if: runner.os == 'Linux'
         run: node --test internal/workspace/web/*.test.mjs

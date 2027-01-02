@@ -41,7 +41,10 @@ def verify_archive(path,target):
             assert resources+"/app/"+name in names,"missing application source"
         for name in ["ARCHWAY-LICENSE","go/LICENSE","go/PATENTS","runtime-lock.json"]:
             assert resources+"/archway-notices/"+name in names,"missing disclosure"
-        assert any(n.endswith("/LICENSES.chromium.html") for n in names),"missing Chromium notice"
+        runtime_notices=manifest["electron"]["notices"]
+        assert set(runtime_notices)=={"LICENSE","LICENSES.chromium.html"}
+        for name,expected in runtime_notices.items():
+            assert hashlib.sha256(read(resources+"/archway-notices/"+name)).hexdigest()==expected,"runtime notice hash mismatch"
         if target.startswith("win32"):
             assert any(n.endswith("/Archway AI.exe") for n in names)
             assert any(n.endswith("/Install.ps1") for n in names)

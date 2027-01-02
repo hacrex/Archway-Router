@@ -59,6 +59,16 @@ def notice_files(resources):
         shutil.copy2(src,dest)
     return notices
 
+def copy_runtime_notices(distro, notices):
+    # macOS distributes notices alongside Electron.app, but packages only the
+    # app bundle. Embed the exact upstream files before signing on every OS.
+    for name in ("LICENSE", "LICENSES.chromium.html"):
+        source=distro/name
+        if not source.is_file():
+            raise RuntimeError("Electron distribution notice missing: "+name)
+        shutil.copy2(source,notices/name)
+    return {name:digest(notices/name) for name in ("LICENSE","LICENSES.chromium.html")}
+
 def package(target,archive,out):
     osname,arch=target.split("-")
     if PLATFORM.get(platform.system())!=osname:
@@ -101,17 +111,14 @@ def package(target,archive,out):
         app=resources/"app";app.mkdir()
         for name in ["package.json","main.cjs","preload.cjs","security.cjs","lifecycle.cjs","vault.cjs"]:
             shutil.copy2(ROOT/"desktop"/name,app/name)
-        # Check upstream redistribution notices are actually included.
-        names={p.name for p in distro.rglob("*") if p.is_file()}
-        if not {"LICENSE","LICENSES.chromium.html"}.issubset(names):
-            raise RuntimeError("Electron distribution notices missing")
         notices=notice_files(resources)
+        runtime_notices=copy_runtime_notices(distro,notices)
         bins=resources/"bin";bins.mkdir()
         env=dict(os.environ,CGO_ENABLED="0",GOTOOLCHAIN="local",GOPROXY="off",GOOS={"win32":"windows","darwin":"darwin","linux":"linux"}[osname],GOARCH={"x64":"amd64","arm64":"arm64"}[arch])
         suffix=".exe" if osname=="win32" else ""
         for name in ["archway","archway-desktop"]:
             run("go","build","-trimpath","-buildvcs=false","-o",bins/(name+suffix),"./cmd/"+name,cwd=ROOT,env=env)
-        manifest={"schema":1,"target":target,"electron":{"version":version,"archive":filename,"sha256":LOCK["sha256"][target],"source":LOCK["source"]},"archway":{"source_revision":subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),"dirty":bool(subprocess.check_output(["git","status","--porcelain"],cwd=ROOT,text=True).strip()),"license":"MIT","binaries":{f.name:digest(f) for f in bins.iterdir()}},"signing":"unsigned preview; macOS ad-hoc only","scope":"component inventory, not complete Chromium SBOM"}
+        manifest={"schema":1,"target":target,"electron":{"version":version,"archive":filename,"sha256":LOCK["sha256"][target],"source":LOCK["source"],"notices":runtime_notices},"archway":{"source_revision":subprocess.check_output(["git","rev-parse","HEAD"],cwd=ROOT,text=True).strip(),"dirty":bool(subprocess.check_output(["git","status","--porcelain"],cwd=ROOT,text=True).strip()),"license":"MIT","binaries":{f.name:digest(f) for f in bins.iterdir()}},"signing":"unsigned preview; macOS ad-hoc only","scope":"component inventory, not complete Chromium SBOM"}
         (notices/"desktop-build.json").write_text(json.dumps(manifest,indent=2)+"\n",encoding="utf-8")
         shutil.copy2(ROOT/"desktop/runtime-lock.json",notices/"runtime-lock.json")
         if osname=="win32":
