@@ -369,3 +369,17 @@ drift, unknown capabilities, separate cloud consent, actual Go gateway
 multimodal transport to a simulated local provider, workspace origin/key
 guards, preview-only metadata and changed-review rejection. Live model
 vision quality and cross-provider interoperability remain unverified.
+
+### Hosted browser acceptance gate
+
+The Linux CI job `Workspace browser smoke (Chromium)` installs a pinned,
+test-only Playwright version and its managed Chromium, compiles both existing
+Go binaries, and runs the browser suite against a loopback synthetic provider.
+It exercises approved/denied productivity previews and inline PNG analysis,
+verifies provider call counts and chat export isolation, then runs the
+existing encrypted history, streaming, model management and BYOK checks.
+Screenshots of synthetic chat, productivity results and image review are
+retained as a CI artifact. No real provider or client secrets are used,
+and no application runtime dependency is introduced. The gate is not passed
+until the hosted run succeeds; actual native desktop and live-model
+validation remain separate.

@@ -107,3 +107,37 @@ jobs:
           path: dist/desktop/archway-ai-preview-*
           if-no-files-found: error
           retention-days: 7
+  workspace-browser-smoke:
+    name: Workspace browser smoke (Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.26.12'
+          cache: false
+      - name: Install test-only Playwright and Chromium
+        run: |
+          python3 -m venv "$RUNNER_TEMP/archway-browser-venv"
+          "$RUNNER_TEMP/archway-browser-venv/bin/python" -m pip install playwright==1.62.0
+          "$RUNNER_TEMP/archway-browser-venv/bin/python" -m playwright install --with-deps chromium
+      - name: Build gateway and workspace
+        run: |
+          go build -buildvcs=false -o "$RUNNER_TEMP/archway-gateway" ./cmd/archway
+          go build -buildvcs=false -o "$RUNNER_TEMP/archway-workspace" ./cmd/archway-desktop
+      - name: Validate browser workflows using a local synthetic provider
+        run: |
+          "$RUNNER_TEMP/archway-browser-venv/bin/python" scripts/smoke-workspace-browser.py \
+            --gateway "$RUNNER_TEMP/archway-gateway" \
+            --workspace "$RUNNER_TEMP/archway-workspace" \
+            --screenshots "$RUNNER_TEMP/archway-browser-evidence"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: archway-browser-evidence
+          path: ${{ runner.temp }}/archway-browser-evidence/*.png
+          if-no-files-found: warn
+          retention-days: 7
