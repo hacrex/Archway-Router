@@ -129,6 +129,10 @@ func (c *Client) chat(ctx context.Context, o Options, p Plan, prompt string) (Ch
 	if err != nil {
 		return result, err
 	}
+	return parseChatReply(raw, o.Task == "structured")
+}
+func parseChatReply(raw []byte, structured bool) (ChatResult, error) {
+	var result ChatResult
 	var reply struct {
 		Choices []struct {
 			Finish  string `json:"finish_reason"`
@@ -147,7 +151,7 @@ func (c *Client) chat(ctx context.Context, o Options, p Plan, prompt string) (Ch
 	if choice.Finish != "stop" || choice.Message.Role != "assistant" || strings.TrimSpace(choice.Message.Content) == "" || len(choice.Message.Content) > 16384 || len(choice.Message.Calls) > 0 || (len(choice.Message.Function) > 0 && string(choice.Message.Function) != "null") {
 		return result, errors.New("incomplete or unrequested tool response")
 	}
-	if o.Task == "structured" {
+	if structured {
 		var obj map[string]json.RawMessage
 		if json.Unmarshal([]byte(choice.Message.Content), &obj) != nil || obj == nil {
 			return result, errors.New("model did not return a valid JSON object")

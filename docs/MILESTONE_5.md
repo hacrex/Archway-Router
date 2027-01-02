@@ -144,3 +144,155 @@ Recommended next batches (subject to review):
 Real provider interoperability and capability calibration, multimodal
 execution, cost/latency ranking, persistent workspace integration through
 this dispatcher, and visible desktop integration remain release gates.
+
+## B03/B04 — Multi-model collaboration and contextual intelligence
+
+The new operator-only `archway intelligence collaborate` command compares
+two to four explicitly selected distinct logical routes. Optionally add
+one independent reviewer and one synthesizer route. The related
+`archway intelligence contextual` command takes a single reviewed route
+and explicit memory and/or document context. Both reuse the B01/B02
+protected capability planner and text response validator. No new HTTP
+endpoint, model downloads, dependency, or desktop redesign.
+
+### Collaboration stages
+
+1. Preflight every requested answer, reviewer and synthesis route before
+   sending any task content. Require declared support for chat (and
+   reasoning for the reasoning task class), protected policies and
+   advertised context/output limits. If any role is denied, unknown or
+   incompatible, fail before generation. All role route names must be
+   distinct; aliases, fallback targets or underlying providers may be
+   shared, so route-name distinction does not prove independent models.
+2. Produce two to four sequential independent answers to the same task
+   and selected context. No contributor receives another answer.
+3. If explicitly selected, the reviewer compares the candidate answers,
+   identifies omissions, errors and disagreement and returns a critique.
+4. If explicitly selected, the synthesizer receives the candidates and
+   any critique to propose a combined answer. Neither critique nor
+   consensus is proof of factual correctness.
+
+All stages are one-shot non-streaming chat completions with no tool
+definitions, no tool execution, no automatic retry and no substitution
+of a different route. An incomplete response or unrequested tool call
+fails validation. Route eligibility is rechecked before and after each
+human approval. The gateway's own target selection, trimming and budgets
+remain authoritative. No atomic configuration snapshot is guaranteed;
+existing protected/local-only request headers remain enforced.
+
+### Usage
+
+Set ARCHWAY_INTELLIGENCE_GATEWAY_KEY to a scoped key for the exact routes.
+
+```sh
+archway intelligence collaborate -participants local-a,local-b \
+  -reviewer local-review -synthesizer local-synthesis \
+  -task code -task-file ./question.txt -gateway http://127.0.0.1:8787 \
+  -audit /absolute/private/audit -context-bytes 16384
+```
+
+Omit reviewer and synthesizer for comparison only. Reviewer and synthesis
+are individually optional. Supported task classes are chat, code and
+reasoning. A route deliberately selected for this operation does not
+need a discovery/model download. Choose known capable routes and respect
+platform-specific context limits.
+
+### Explicit contextual intelligence
+
+Optionally specify the existing encrypted agent workspace with
+`-memory-store ./private-agents -memory-profile PROFILE` and/or the encrypted
+knowledge store with `-store ./knowledge -limit 3`. The respective existing
+ARCHWAY_AGENT_WORKSPACE_KEY and ARCHWAY_KNOWLEDGE_KEY must be present.
+Only operator-authored notes from the named profile are selected; its
+system instructions, model configuration, tool list and job history are
+not sent. The selected profile's local-only privacy restriction applies
+to the entire operation, including derivative model outputs; the notes
+are never sent to cloud-authorized routes, even with a cloud consent flag.
+Review is required for every outgoing payload.
+
+Knowledge retrieval uses the existing offline authenticated lexical search,
+selecting at most four whole chunks; no embedding server, remote search,
+parser or external source is used. Missing evidence fails before generation
+rather than silently omitting requested document context. The request
+uses numbered excerpts only, not file paths, document or chunk IDs,
+filenames or local range metadata. Local result includes a source-number
+mapping to document/chunk ID, filename and exact original byte/line ranges.
+The model is instructed to distinguish evidence from inference. These are
+source references, **not** verified answer citations or semantic entailment;
+use the existing `intelligence run -task document` grounded RAG handler
+for exact quote validation. Contextual outputs do not automatically become
+durable memory.
+
+For a single model with reviewed knowledge or memory:
+
+```sh
+archway intelligence contextual -route local-general \
+  -task-file ./question.txt -gateway http://127.0.0.1:8787 \
+  -memory-store ./private-agents -memory-profile ops-assistant \
+  -store ./knowledge -limit 2 -audit /absolute/private/audit
+```
+
+This is a stateless contextual turn; the operator explicitly selects context
+again on later turns. It does not create a saved conversation or automatically
+mine model responses for future memory. Stores are held under their existing
+locks for the operation, keeping selected context and profile policy stable.
+
+### Disclosure and budgets
+
+Every exact outgoing JSON payload is displayed as untrusted escaped data
+to the interactive operator, with logical route, stage and execution class.
+A fresh typed challenge is required to send it, including to local models.
+Cancellation or rejection stops all later stages. This is operator
+confirmation, not independent human authentication. No unattended approval
+flag or cross-model output sharing without review.
+
+- `-allow-cloud-generation` is required for cloud-authorized routes.
+- `-allow-cloud-context` is separately required if memory/document context
+  will reach any cloud-authorized route (including reviewers/synthesizers).
+- `-allow-cloud-collaboration` is separately required for any cloud-authorized
+  critique/synthesis that would receive another model's output.
+- All requested stages' privacy requirements are checked before any generation.
+  An all-local snapshot under a hybrid policy is cloud-authorized, not
+  proven offline; only enforced local-only policy qualifies for the local
+  disclosure branch. No cloud fallback on failure.
+
+Limits: 2–4 independent answers + optional review + synthesis, maximum six
+logical requests (single contextual turn: one). Explicit max-requests,
+per-request 1–32 KiB, cumulative 256 KiB, per-request 64–2048 requested
+output tokens, total requested allowance up to 12,288, overall timeout
+1s–10m, task file 8 KiB, response text 8 KiB. Context has up to eight
+512-byte memory notes, four whole excerpts (each up to 4,800 bytes) and
+16 KiB combined raw context. Serialized payloads count against request
+byte limits; if review/synthesis exceeds limits, stop rather than silently
+truncate evidence or outputs. The full planned requested token allowance
+must fit before generation. Requested allowances and logical model requests
+are not actual usage or hard billing guarantees; underlying gateway
+routing can make multiple target attempts.
+
+Metadata-only private JSONL audit records approval proposals, synced
+request intent, response receipt and terminal state with stage/route,
+execution class and counters; no prompts, memory, excerpts, model answers,
+source metadata or credentials. Output JSON includes prior successful
+answers and local source references even if a later stage stops, with
+explicit completed, denied, budget_exhausted or failed state. No automatic
+persistence of answer content, encrypted resumable collaboration state,
+tool calls, or automatic model execution on resume. Handle stdout as
+sensitive data. Existing gateway body logging is disabled for these
+protected requests. Audit metadata is not tamper-proof.
+
+### Validation and remaining work
+
+Tests use loopback simulated models, encrypted local context, and the
+actual Go gateway against a simulated provider. They cover independent
+answers, review/synthesis transfer, single contextual selection, unchanged
+exact reviewed payload, metadata-only audit, local source mapping, no
+matching evidence, separate cloud consents, local-profile restriction,
+unauthorized reviewer, duplicate routes, token/request/byte budgets,
+denied approval, cancellation, route drift and invalid model responses.
+No live inference/provider comparison or third-party MCP calls.
+
+Remaining: actual model/provider quality/interoperability, claim-level
+grounding and independent verification, persistent contextual chat history,
+automated memory extraction (only with consent), parallel collaboration,
+multimodal execution and visible desktop integration. Next B05/B06 can add
+bounded multimodal and productivity workflows without redesigning UI.

@@ -444,3 +444,10 @@ See [M4 workspace examples](docs/MILESTONE_4.md).
 and protected chat, lexical document Q&A and interactive MCP agent dispatch.
 Explicit candidate routes and cloud consent are required; no automatic
 cross-route retry. See [M5 routing architecture](docs/MILESTONE_5.md).
+
+`archway intelligence collaborate help` adds independently answered
+multi-route comparison, optional critique/synthesis and explicit review of
+each outgoing payload. `archway intelligence contextual help` uses one
+model with selected encrypted profile memory and local lexical document
+context. No automatic cloud sharing or durable memory extraction. See
+[M5 collaboration and contextual intelligence](docs/MILESTONE_5.md).

@@ -19,6 +19,8 @@ import (
 )
 
 const intelligenceUsage = `archway intelligence <plan|run> [flags]
+archway intelligence collaborate help   compare, review and synthesize models
+archway intelligence contextual help    one model with reviewed memory/documents
   -task CLASS             chat, code, reasoning, structured, document,
                           agent (native tools), agent-json, vision (plan only)
   -candidates A,B         explicitly reviewed logical model routes, ordered
@@ -48,6 +50,9 @@ func intelligenceCmd(args []string) error {
 		return err
 	}
 	action := args[0]
+	if action == "collaborate" || action == "contextual" {
+		return collaborationCmd(args[1:], action == "contextual")
+	}
 	if action != "plan" && action != "run" {
 		return errors.New("unknown intelligence action")
 	}
