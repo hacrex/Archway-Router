@@ -1,6 +1,9 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"github.com/example/archway/internal/knowledge"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -85,6 +88,72 @@ func TestChatRequireLocalPolicy(t *testing.T) {
 		res.Body.Close()
 		if res.StatusCode != tc.want {
 			t.Fatalf("got %d want %d", res.StatusCode, tc.want)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatal(hits.Load())
+	}
+}
+
+func TestChatRequireProtectedPolicy(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"choices":[{"message":{"content":"ok"}}]}`)
+	}))
+	defer up.Close()
+	e := setupWithConfig(t, &config.Config{Providers: []config.Provider{{Name: "p", Type: "openai", Execution: "local", BaseURL: up.URL}}, Combos: []config.Combo{{Name: "m", Strategy: "priority", Targets: []config.Target{{Provider: "p", Model: "model"}}}}})
+	scoped, _, err := e.keys.CreateScoped("private", nil, nil, "local_only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		token string
+		want  int
+	}{{e.token, 403}, {scoped, 200}} {
+		req, _ := http.NewRequest("POST", e.srv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"m","messages":[{"role":"user","content":"private"}]}`))
+		req.Header.Set("Authorization", "Bearer "+tc.token)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Archway-Require-Protected", "1")
+		r, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.Body.Close()
+		if r.StatusCode != tc.want {
+			t.Fatal(r.StatusCode, tc.want)
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatal(hits.Load())
+	}
+}
+
+func TestRAGRealGatewayGuard(t *testing.T) {
+	var hits atomic.Int32
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": `{"answer":"Payment is 30 days","insufficient":false,"citations":[{"source":1,"quote":"Payment: 30 days"}]}`}}}})
+	}))
+	defer up.Close()
+	e := setupWithConfig(t, &config.Config{Providers: []config.Provider{{Name: "p", Type: "openai", Execution: "local", BaseURL: up.URL}}, Combos: []config.Combo{{Name: "m", Strategy: "priority", Targets: []config.Target{{Provider: "p", Model: "model"}}}, {Name: "tiny", Strategy: "priority", TrimTokens: 10, Targets: []config.Target{{Provider: "p", Model: "model"}}}}})
+	scoped, _, err := e.keys.CreateScoped("private", nil, nil, "local_only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, route := range []string{"m", "tiny"} {
+		g, err := knowledge.NewGatewayGenerator(e.srv.URL, route, scoped, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := g.Answer(context.Background(), "What is payment?", knowledge.SearchResult{Hits: []knowledge.SearchHit{{Chunk: knowledge.Chunk{ID: "fixture:1", DocumentID: "fixture", Source: "doc.txt", StartLine: 1, Text: "Payment: 30 days"}}}}, knowledge.GenerationOptions{ContextBytes: knowledge.DefaultContextBytes, AnswerTokens: 512})
+		if route == "m" && (err != nil || len(out.Citations) != 1) {
+			t.Fatal(out, err)
+		}
+		if route == "tiny" && err == nil {
+			t.Fatal("trim cap bypassed")
 		}
 	}
 	if hits.Load() != 1 {

@@ -32,6 +32,7 @@ import (
 
 const usage = `archway <command> [flags]
 
+  knowledge                 local encrypted document workspace (knowledge help)
   runtime                   manage an existing local Ollama runtime (runtime help)
   setup                     create your config, secrets and state folder (safe to re-run)
   serve                     start the gateway
@@ -64,6 +65,8 @@ func main() {
 	}
 	var err error
 	switch os.Args[1] {
+	case "knowledge":
+		err = knowledgeCmd(os.Args[2:])
 	case "runtime":
 		err = runtimeCmd(os.Args[2:])
 	case "setup":

@@ -407,3 +407,15 @@ Use `archway runtime scan -directory DIR`, `inspect -file MODEL.gguf`,
 `hash -file PATH`, or `verify -file PATH -sha256 HEX` for local discovery,
 metadata inspection and file integrity checks without loading a model.
 See [M2 runtime management](docs/MILESTONE_2.md) for usage and limitations.
+
+## Knowledge workspace (M3 preview)
+
+Start with `archway knowledge help` for an opt-in encrypted local document
+store, TXT/Markdown/CSV ingestion and citation-ready chunk ranges.
+Explicit `knowledge index` and `knowledge search` commands now support
+local-first embeddings, authenticated encrypted vector records and bounded
+cosine retrieval; cloud embeddings require explicit per-call consent.
+The `knowledge ask` command uses protected gateway routes for single-turn
+source-grounded chat with verified quote ranges, hybrid/lexical retrieval
+and separate cloud consent. Offline labeled lexical evaluation is available. See
+[M3 knowledge workspace](docs/MILESTONE_3.md) for commands and limitations.
